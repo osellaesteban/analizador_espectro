@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS 
+        "src/i2c_master_mgr.c"
+        "src/tca9548a.c"
+    INCLUDE_DIRS 
+        "inc"
+    REQUIRES 
+        esp_driver_i2c
+)

@@ -1,0 +1,9 @@
+idf_component_register(
+    SRCS 
+        "src/web_server.c"
+    INCLUDE_DIRS 
+        "inc"
+    REQUIRES 
+        esp_http_server
+        common
+)

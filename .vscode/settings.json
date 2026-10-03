@@ -35,5 +35,9 @@
   },
   "idf.monitorPort": "COM6",
   "idf.flashType": "JTAG",
-  "idf.port": "COM6"
+  "idf.port": "COM6",
+  "C_Cpp.errorSquiggles": "enabled"
+}
+{
+    "C_Cpp.default.compileCommands": "${workspaceFolder}/build/compile_commands.json"
 }
