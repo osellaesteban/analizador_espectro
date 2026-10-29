@@ -19,7 +19,9 @@ typedef enum {
     SPECTRAL_GAIN_64X  = 7,
     SPECTRAL_GAIN_128X = 8,
     SPECTRAL_GAIN_256X = 9,
-    SPECTRAL_GAIN_512X = 10
+    SPECTRAL_GAIN_512X = 10,
+    SPECTRAL_GAIN_1024X = 11,   // Solo AS7343
+    SPECTRAL_GAIN_2048X = 12    // Solo AS7343
 } spectral_gain_t;
 
 // Estructura de configuración de tiempos e integración

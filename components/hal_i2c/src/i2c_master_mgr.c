@@ -58,6 +58,15 @@ esp_err_t hal_i2c_read_reg(void *i2c_dev_handle, uint8_t reg, uint8_t *data, siz
     return i2c_master_transmit_receive(dev, &reg, 1, data, len, -1);
 }
 
+esp_err_t hal_i2c_read_reg_stop(void *i2c_dev_handle, uint8_t reg, uint8_t *data, size_t len) {
+    if (!i2c_dev_handle || !data || len == 0) return ESP_ERR_INVALID_ARG;
+
+    i2c_master_dev_handle_t dev = (i2c_master_dev_handle_t)i2c_dev_handle;
+    esp_err_t ret = i2c_master_transmit(dev, &reg, 1, -1);
+    if (ret != ESP_OK) return ret;
+    return i2c_master_receive(dev, data, len, -1);
+}
+
 esp_err_t hal_i2c_write_reg(void *i2c_dev_handle, uint8_t reg, uint8_t data) {
     if (!i2c_dev_handle) return ESP_ERR_INVALID_ARG;
     

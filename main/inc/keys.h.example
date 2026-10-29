@@ -1,0 +1,15 @@
+#ifndef KEYS_H
+#define KEYS_H
+
+/* Copiar como keys.h y completar. Ver comentarios en keys.h. */
+
+#define DEFAULT_NETS_ONLY_IF_EMPTY  1
+
+typedef struct { const char *ssid; const char *pass; } default_net_t;
+
+static const default_net_t DEFAULT_NETS[] = {
+    { "MiRed1", "clave1" },
+    { "MiRed2", "clave2" },
+};
+
+#endif // KEYS_H

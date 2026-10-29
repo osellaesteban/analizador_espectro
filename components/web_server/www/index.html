@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Analizador espectral</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header id="top">
+  <button id="menuBtn" type="button" aria-label="Abrir menú" aria-expanded="false" aria-controls="side">☰</button>
+  <span class="brand">Analizador espectral</span>
+  <div class="chips" aria-live="polite">
+    <span class="chip" id="chipNet"><i class="dot"></i><span>Red…</span></span>
+    <span class="chip" id="chipState"><i class="dot"></i><span>Estado…</span></span>
+    <span class="chip" id="chipBlank"><i class="dot"></i><span>Fondo…</span></span>
+  </div>
+</header>
+<div id="banner" class="hidden" role="alert">Sin conexión con el equipo. Reintentando…</div>
+<nav id="side" aria-label="Módulos">
+  <div class="logo">Espectro</div>
+  <a href="#inicio" data-v="inicio">Inicio</a>
+  <a href="#operacion" data-v="operacion">Operación</a>
+  <a href="#config" data-v="config">Configuración</a>
+  <a href="#reporte" data-v="reporte">Reporte</a>
+  <a href="#conexion" data-v="conexion">Conexión</a>
+  <div class="foot" id="fwVer">fw —</div>
+</nav>
+<div id="scrim" class="hidden"></div>
+<main id="main">
+  <section id="v-inicio" class="hidden"></section>
+  <section id="v-operacion" class="hidden"></section>
+  <section id="v-config" class="hidden"></section>
+  <section id="v-reporte" class="hidden"></section>
+  <section id="v-conexion" class="hidden"></section>
+</main>
+<dialog id="dlg"></dialog>
+<div id="toast" role="status"></div>
+<script src="/app.js"></script>
+</body>
+</html>
