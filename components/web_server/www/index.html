@@ -14,6 +14,7 @@
   <div class="chips" aria-live="polite">
     <span class="chip" id="chipNet"><i class="dot"></i><span>Red…</span></span>
     <span class="chip" id="chipState"><i class="dot"></i><span>Estado…</span></span>
+    <span class="chip" id="chipCal"><i class="dot"></i><span>Calibración…</span></span>
     <span class="chip" id="chipBlank"><i class="dot"></i><span>Fondo…</span></span>
   </div>
 </header>
@@ -22,6 +23,7 @@
   <div class="logo">Espectro</div>
   <a href="#inicio" data-v="inicio">Inicio</a>
   <a href="#operacion" data-v="operacion">Operación</a>
+  <a href="#calibracion" data-v="calibracion">Calibración</a>
   <a href="#config" data-v="config">Configuración</a>
   <a href="#reporte" data-v="reporte">Reporte</a>
   <a href="#conexion" data-v="conexion">Conexión</a>
@@ -31,12 +33,14 @@
 <main id="main">
   <section id="v-inicio" class="hidden"></section>
   <section id="v-operacion" class="hidden"></section>
+  <section id="v-calibracion" class="hidden"></section>
   <section id="v-config" class="hidden"></section>
   <section id="v-reporte" class="hidden"></section>
   <section id="v-conexion" class="hidden"></section>
 </main>
 <dialog id="dlg"></dialog>
 <div id="toast" role="status"></div>
+<script src="/calib.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

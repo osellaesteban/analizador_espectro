@@ -1,0 +1,7 @@
+# Name,   Type, SubType, Offset,   Size,     Flags
+# Las tres primeras son identicas a partitions_singleapp_large.csv (NVS y app no se mueven).
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+factory,  app,  factory, 0x10000,  0x177000,
+# Calibracion espectral (tabla cruda del monocromador, documentos de calibracion, LUT de LEDs).
+calib,    data, 0x40,    0x190000, 0x30000,

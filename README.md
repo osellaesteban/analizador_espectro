@@ -37,6 +37,7 @@ El rol de cada sensor (`t180` / `f90` / `none`) es configurable desde la app.
 
 ## Cómo funciona
 
+0. **Calibración previa (una vez):** de los sensores con un monocromador y de los LEDs con un espectrómetro de referencia (ver [Calibración](#calibración)).
 1. **Calibración de fondo:** se recorre una *secuencia de iluminación* sin muestra (o con el solvente). Por defecto: oscuro, R, G, B, blanco.
 2. **Medición:** se recorre la misma secuencia con la probeta. Cada estudio guarda los datos crudos de la muestra, el fondo vigente y la configuración usada, así que es autocontenido.
 3. **Cálculo** (en el navegador), con `D` = paso oscuro, `B` = fondo y `S` = muestra, por canal:
@@ -51,13 +52,26 @@ Si cambia la configuración de sensores, de medición o de secuencia, el fondo p
 
 El rizado de un LED con PWM integrado durante el tiempo de integración `tint` es como máximo ≈ `1 / (f_pwm · tint)`. La regla del proyecto es mantener `f_pwm · tint ≥ 100` (error ≤ 1 %). Con 20 kHz (valor por defecto) y ≈ 50 ms hay unos 1000 períodos. Los niveles 0 % y 100 % se generan como nivel constante, sin conmutación. La API avisa cuando no se cumple la regla.
 
+## Calibración
+
+Módulo **Calibración** de la interfaz. Se hace una vez (y se repite si cambian los sensores, la geometría o los LEDs).
+
+1. **Sensores con monocromador:** se elige el rango y el paso (1, 5, 10, 25, 50 o 100 nm). La app indica la longitud de onda; se pone en el monocromador, se apunta el haz a un sensor, luego al otro, y se registra (Enter captura y avanza). Se toma también un punto oscuro por sensor. El equipo guarda la tabla cruda y la app deriva por canal el **centroide**, el **FWHM**, el pico y la curva de respuesta; el centroide reemplaza a la longitud de onda nominal en gráficos e informes.
+2. **LEDs con espectrómetro calibrado:** la app enciende cada color con distintos PWM (5, 10, 20 … 100 %); se mide con el espectrómetro y se carga el archivo exportado (CSV/TXT con nm y valor, se aceptan varios a la vez en orden). Se obtienen la potencia óptica real en función del PWM, el espectro de cada LED y una **tabla de linealización** que el equipo aplica: con ella activa, los pasos de la secuencia en % son potencia óptica relativa y no ciclo de trabajo.
+3. **Cobertura LED × canal:** con ambas calibraciones la app muestra qué fracción de la luz de cada LED ve cada canal, o sea con qué pasos se puede medir cada longitud de onda.
+
+Los datos se guardan en una partición propia de la flash (`calib`, ver `partitions.csv`) que no toca NVS: no se pierden redes ni estudios al actualizar. Detalles y API en [`docs/ARQUITECTURA.md`](docs/ARQUITECTURA.md#8-calibración-componente-calibration).
+
+> Al pasar de una versión anterior hay que cargar el firmware con `idf.py flash` (escribe la nueva tabla de particiones). Las redes y estudios guardados se conservan porque NVS no se mueve.
+
 ## Interfaz web
 
-Aplicación de una sola página en HTML/JS puro, sin dependencias, embebida en el binario. Menú lateral con cinco módulos:
+Aplicación de una sola página en HTML/JS puro, sin dependencias, embebida en el binario. Menú lateral con seis módulos:
 
 - **Inicio:** descripción del sistema y estado breve.
 - **Operación:** calibración de fondo, estado de los LED, lectura en vivo, iniciar y cancelar mediciones.
 - **Configuración:** LED (pines, frecuencia, tope de intensidad), sensores (rol, canal del mux, ganancia, tiempos), parámetros de medición y secuencia.
+- **Calibración:** barrido con monocromador, caracterización de LEDs, linealización y cobertura.
 - **Reporte:** estudios guardados y generación del PDF.
 - **Conexión:** redes Wi-Fi guardadas, escaneo, alta y baja.
 
@@ -84,13 +98,15 @@ idf.py build flash monitor
 
 `main/inc/keys.h` contiene credenciales y está en `.gitignore`. Las redes de fábrica se cargan en la memoria del equipo (NVS) según `DEFAULT_NETS_ONLY_IF_EMPTY`; después se administran desde la app. Un `flash` normal no borra las redes guardadas, pero un borrado completo de la flash sí.
 
+Por el puerto serie, cada 10 s (`STATUS_LOG_PERIOD_S` en `main/inc/app_config.h`) se imprime con el tag `ESTADO` el estado del Wi-Fi (SSID, IP, RSSI, clientes del AP), del estudio, el tiempo activo y la memoria libre.
+
 ### Probar la interfaz sin hardware
 
 ```bash
 node tools/mock_server.js 8080   # abrir http://localhost:8080
 ```
 
-Simula sensores, LED, calibración, mediciones, configuración y Wi-Fi con la misma API que el firmware.
+Simula sensores, LED, calibración (sensores y LEDs), mediciones, configuración y Wi-Fi con la misma API que el firmware.
 
 ## Estructura del proyecto
 
@@ -100,14 +116,16 @@ components/
   hal_i2c/            Bus I²C maestro y multiplexor TCA9548A
   spectral_sensors/   Drivers AS7341 / AS7343 con interfaz polimórfica
   sensor_hub/         Dueño del mux y los sensores; asigna roles; serializa el acceso
-  led_ctrl/           LED RGB por LEDC (ánodo común, frecuencia y pines configurables)
+  led_ctrl/           LED RGB por LEDC (ánodo común, frecuencia y pines configurables, linealización)
+  calibration/        Sesión del monocromador, almacenamiento en la partición calib, LUT de LEDs
   study_engine/       Máquina de estados: calibración de fondo, medición, cancelación
   app_settings/       Configuración, redes Wi-Fi y estudios en NVS
   wifi_manager/       Estación + redes guardadas + AP de respaldo
   web_server/         API REST y archivos estáticos embebidos (www/)
   json_lite/          Parser y escritor JSON mínimo, sin dependencias
   common/             Tipos compartidos
-docs/ARQUITECTURA.md  Arquitectura, flujo de medición y contrato completo de la API
+partitions.csv        Tabla de particiones (agrega «calib»)
+docs/ARQUITECTURA.md  Arquitectura, flujo de medición, calibración y contrato completo de la API
 tools/mock_server.js  Servidor simulado de la API
 ```
 
@@ -126,7 +144,8 @@ curl http://espectro.local/api/measure/result
 
 - Los drivers AS7341 y AS7343 funcionan en el prototipo.
 - Servidor web, motor de estudios, Wi-Fi e interfaz: implementados, con prueba parcial en la placa.
-- Pendiente: medición de la tensión de batería, apagado del AP por inactividad, portal cautivo con DNS, validación del PWM contra el rizado real con luz real, y ajuste de ganancias por sensor según la geometría óptica.
+- Calibración (sensores, LEDs, linealización): implementada; la interfaz y el almacenamiento se probaron en PC, falta probarla en la placa con el monocromador y el espectrómetro.
+- Pendiente: medición de la tensión de batería, apagado del AP por inactividad, portal cautivo con DNS, validación del PWM contra el rizado real con luz real, ajuste de ganancias por sensor según la geometría óptica, y reconstrucción del espectro de transmitancia usando las curvas calibradas.
 - La API no tiene autenticación: no exponer el equipo fuera de una red local de confianza.
 
 ## Licencia

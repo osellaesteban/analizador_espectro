@@ -160,7 +160,7 @@ function svgLine(W, series, o) {
   let xs = [], ys = [];
   series.forEach((s) => s.pts.forEach((p) => { xs.push(p[0]); ys.push(p[1]); }));
   if (!xs.length) { xs = [400, 900]; ys = [0, 1]; }
-  const x0 = Math.floor(Math.min.apply(null, xs) / 50) * 50 - 25, x1 = Math.ceil(Math.max.apply(null, xs) / 50) * 50 + 25;
+  const x0 = o.xmin != null ? o.xmin : Math.floor(Math.min.apply(null, xs) / 50) * 50 - 25, x1 = o.xmax != null ? o.xmax : Math.ceil(Math.max.apply(null, xs) / 50) * 50 + 25;
   let y0 = o.ymin != null ? o.ymin : Math.min(0, Math.min.apply(null, ys)), y1 = Math.max.apply(null, ys);
   y1 = o.ymax != null ? o.ymax : y1 + Math.abs(y1 - y0) * .08; if (!(y1 > y0)) y1 = y0 + 1;
   const yt = niceTicks(y0, y1, 5), xt = niceTicks(x0, x1, W < 500 ? 5 : 8), ystep = yt.length > 1 ? yt[1] - yt[0] : 1;
@@ -184,7 +184,7 @@ function svgLine(W, series, o) {
   series.forEach((s) => {
     if (!s.pts.length) return;
     svg.appendChild(sv('polyline', { fill: 'none', stroke: s.color, 'stroke-width': 2, 'stroke-linejoin': 'round', points: s.pts.map((p) => X(p[0]).toFixed(1) + ',' + Y(p[1]).toFixed(1)).join(' ') }));
-    s.pts.forEach((p) => svg.appendChild(sv('circle', { cx: X(p[0]), cy: Y(p[1]), r: 3, fill: s.color }, sv('title', {}, s.name + ' · ' + fmt(p[0]) + ' nm: ' + fmt(p[1], 3)))));
+    if (!o.nodots) s.pts.forEach((p) => svg.appendChild(sv('circle', { cx: X(p[0]), cy: Y(p[1]), r: 3, fill: s.color }, sv('title', {}, s.name + ' · ' + fmt(p[0]) + ' nm: ' + fmt(p[1], 3)))));
   });
   return svg;
 }
@@ -359,7 +359,7 @@ function pdfChart(p, x, y, w, hh, series, o) {
   let xs = [], ys = [];
   series.forEach((s) => s.pts.forEach((q) => { xs.push(q[0]); ys.push(q[1]); }));
   if (!xs.length) { xs = [400, 900]; ys = [0, 1]; }
-  const x0 = Math.floor(Math.min.apply(null, xs) / 50) * 50 - 25, x1 = Math.ceil(Math.max.apply(null, xs) / 50) * 50 + 25;
+  const x0 = o.xmin != null ? o.xmin : Math.floor(Math.min.apply(null, xs) / 50) * 50 - 25, x1 = o.xmax != null ? o.xmax : Math.ceil(Math.max.apply(null, xs) / 50) * 50 + 25;
   let y0 = Math.min(0, Math.min.apply(null, ys)), y1 = Math.max.apply(null, ys); y1 += Math.abs(y1 - y0) * .08; if (!(y1 > y0)) y1 = y0 + 1;
   const yt = niceTicks(y0, y1, 5), xt = niceTicks(x0, x1, 7), st = yt.length > 1 ? yt[1] - yt[0] : 1;
   y0 = Math.min(y0, yt[0]); y1 = Math.max(y1, yt[yt.length - 1]);
@@ -405,7 +405,8 @@ function buildPdf(st) {
 
   sec('Configuración utilizada');
   tbl([42, 42, 26, 18, 20, 32], ['Sensor', 'Rol', 'Ganancia', 'ATIME', 'ASTEP', 'Tint (ms)'], sn.map((s) => [(s.type || s.id), ROLES[s.role] || s.role, GAINS[s.gain] || String(s.gain), String(s.atime), String(s.astep), fmt(s.tint_ms, 2)]));
-  kv('PWM del LED', fmt(c.led_freq_hz) + ' Hz');
+  kv('PWM del LED', fmt(c.led_freq_hz) + ' Hz' + (CAL.led && CAL.status && CAL.status.lut && CAL.status.lut.enabled ? ' · potencia linealizada' : ''));
+  kv('Calibración', (CAL.sensor ? 'sensores calibrados el ' + fdate(CAL.sensor.ts) : 'sensores sin calibrar (longitudes de onda nominales)') + (CAL.led ? ' · LEDs caracterizados el ' + fdate(CAL.led.ts) : ' · LEDs sin caracterizar'));
   kv('Medición', 'Promedios: ' + c.avg + ' · Descartes: ' + c.discard + ' · Estabilización: ' + fmt(c.settle_ms) + ' ms');
   need(12); y += 1; p.text(L, y, 'Secuencia de iluminación', { size: 9.5, bold: true, color: '#444444' }); y += 5;
   an.steps.forEach((s) => { need(5.5); p.rect(L, y - 3.2, 4, 4, '#' + [s.r, s.g, s.b].map((v) => Math.round(v * 2.55).toString(16).padStart(2, '0')).join(''), '#888888'); p.text(L + 6, y, s.name + (isDark(s) ? ' (referencia de oscuro)' : '') + ' — R ' + s.r + ' % · G ' + s.g + ' % · B ' + s.b + ' %', { size: 9 }); y += 5; });
@@ -472,6 +473,7 @@ const Inicio = {
       h('div', { class: 'card' }, h('h2', {}, 'Flujo recomendado'),
         h('ol', { class: 'steps' },
           h('li', {}, h('b', {}, 'Configurar'), ' sensores, LEDs y secuencia (módulo Configuración).'),
+          h('li', {}, h('b', {}, 'Calibrar'), ' una vez los sensores (monocromador) y los LEDs (espectrómetro de referencia) en el módulo Calibración.'),
           h('li', {}, h('b', {}, 'Calibrar el fondo'), ' con la cubeta vacía o con el solvente (Operación → Calibrar fondo).'),
           h('li', {}, h('b', {}, 'Medir la muestra'), ' en la misma posición (Operación → Iniciar medición) y revisar los gráficos.'),
           h('li', {}, h('b', {}, 'Generar el informe'), ' en PDF desde el módulo Reporte.'))),
@@ -486,6 +488,7 @@ const Inicio = {
       (st.sensors || []).map((s) => kv(s.type, (ROLES[s.role] || s.role) + (s.ok ? '' : ' · ERROR'))),
       kv('LED', 'R ' + st.led.r + ' · G ' + st.led.g + ' · B ' + st.led.b + ' %'),
       kv('Red', w.ssid ? w.ssid + ' (' + w.ip + ')' : 'AP ' + (w.ap_ssid || '')),
+      kv('Calibración', (st.cal && st.cal.sensor ? 'Sensores ✓' : 'Sensores —') + ' · ' + (st.cal && st.cal.led ? 'LEDs ✓' : 'LEDs —') + (st.cal && st.cal.lut ? ' · linealizado' : '')),
       kv('Fondo', b.valid ? (b.stale ? 'Obsoleto · ' : 'Válido · ') + fdate(b.ts) : 'Sin calibrar'),
       kv('Estudios guardados', fmt(st.studies)), kv('Memoria libre', fmt(st.heap / 1024, 0) + ' KiB'), kv('Tiempo activo', fmtUp(st.uptime_s)), kv('Firmware', st.fw)));
   },
@@ -834,7 +837,7 @@ const Net = {
 };
 
 // ============================================================ barra de estado, sondeo y navegación
-const VIEWS = { inicio: Inicio, operacion: Op, config: Cfg, reporte: Rep, conexion: Net };
+const VIEWS = { inicio: Inicio, operacion: Op, calibracion: CalView, config: Cfg, reporte: Rep, conexion: Net };
 function chip(id, cls, text) { const c = $(id); c.firstChild.className = 'dot ' + cls; c.lastChild.textContent = text; c.title = text; }
 function renderBar(st) {
   const w = st.wifi || {};
@@ -842,6 +845,8 @@ function renderBar(st) {
   const m = { idle: ['ok', 'Listo'], blank: ['busy', 'Calibrando fondo'], measuring: ['busy', 'Midiendo'], error: ['bad', 'Error'] }[st.state] || ['warn', st.state];
   chip('chipState', m[0], m[1] + (busy() ? ' ' + st.progress.pct + ' %' : ''));
   const b = st.blank || {};
+  const cl = st.cal || {}, nc = (cl.sensor ? 1 : 0) + (cl.led ? 1 : 0);
+  chip('chipCal', nc === 2 ? 'ok' : 'warn', nc === 2 ? 'Calibrado' : nc ? 'Calibración parcial' : 'Sin calibración');
   chip('chipBlank', b.valid ? (b.stale ? 'warn' : 'ok') : 'bad', b.valid ? (b.stale ? 'Fondo obsoleto' : 'Fondo válido') : 'Sin fondo');
   $('fwVer').textContent = 'fw ' + (st.fw || '—');
 }

@@ -8,6 +8,7 @@ idf_component_register(
         hal_i2c
         app_settings
         led_ctrl
+        calibration
         sensor_hub
         study_engine
         wifi_manager

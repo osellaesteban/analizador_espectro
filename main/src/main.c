@@ -4,12 +4,14 @@
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
 #include "mdns.h"
 #include "nvs_flash.h"
 
 #include "app_config.h"
 #include "keys.h"
 #include "app_settings.h"
+#include "calib_led.h"
 #include "i2c_master_mgr.h"
 #include "led_ctrl.h"
 #include "sensor_hub.h"
@@ -71,6 +73,33 @@ static void seed_default_networks(void)
     if (added) ESP_LOGI(TAG, "%d red(es) de fabrica cargada(s)", added);
 }
 
+
+/* Informe periodico por el puerto serie: estado de la conexion (y del estudio en curso). */
+static void status_log_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(STATUS_LOG_PERIOD_S * 1000));
+
+        wifi_info_t wi;
+        wifi_manager_get_info(&wi);
+        study_status_t st;
+        study_engine_get_status(&st);
+        static const char *const ST[] = { "reposo", "calibrando fondo", "midiendo", "error" };
+
+        char sta[96], ap[96];
+        if (wi.connected)       snprintf(sta, sizeof(sta), "conectado a \"%s\" IP %s RSSI %d dBm", wi.ssid, wi.ip, wi.rssi);
+        else if (wi.connecting) snprintf(sta, sizeof(sta), "conectando...");
+        else                    snprintf(sta, sizeof(sta), "sin conexion");
+        if (wi.ap_active)       snprintf(ap, sizeof(ap), " | AP \"%s\" %s, %u cliente(s)", wi.ap_ssid, wi.ap_ip, (unsigned)wi.ap_clients);
+        else                    ap[0] = '\0';
+
+        ESP_LOGI("ESTADO", "Wi-Fi: %s%s | estudio: %s | activo %llu s | heap %u B",
+                 sta, ap, ST[st.state <= STUDY_ST_ERROR ? st.state : 0],
+                 (unsigned long long)(esp_timer_get_time() / 1000000), (unsigned)esp_get_free_heap_size());
+    }
+}
+
 /* Tarea de arranque: la inicializacion de sensores tarda unos segundos y necesita mas pila que app_main. */
 static void boot_task(void *arg)
 {
@@ -93,6 +122,7 @@ static void boot_task(void *arg)
     ESP_ERROR_CHECK(hal_i2c_master_init(I2C_MASTER_SDA_IO, I2C_MASTER_SCL_IO, I2C_MASTER_NUM, I2C_MASTER_FREQ_HZ));
 
     check("led_ctrl_init", led_ctrl_init(&cfg.led));
+    calib_led_load();                                       /* linealizacion de LEDs (si esta calibrada) */
     check("sensor_hub_init", sensor_hub_init(&cfg));        /* los sensores caidos se reintentan al aplicar config */
     check("study_engine_init", study_engine_init());
 
@@ -100,6 +130,8 @@ static void boot_task(void *arg)
     wifi_manager_set_ip_callback(on_got_ip);
     check("web_server_start", web_server_start());
     check("wifi_manager_start", wifi_manager_start());      /* redes guardadas -> AP de respaldo */
+
+    if (STATUS_LOG_PERIOD_S > 0) xTaskCreate(status_log_task, "status_log", 3072, NULL, 1, NULL);
 
     ESP_LOGI(TAG, "Arranque completo. Heap libre: %u bytes", (unsigned)esp_get_free_heap_size());
     vTaskDelete(NULL);

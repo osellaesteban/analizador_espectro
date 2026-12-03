@@ -18,6 +18,7 @@
 typedef struct { const char *ssid; const char *pass; } default_net_t;
 
 static const default_net_t DEFAULT_NETS[] = {
+    { "Deco",   "Chiqui74.053114" },
     { "fiuner", "wifiuner08" },
     /* { "OtraRed", "clave" }, */
 };

@@ -171,14 +171,91 @@ Cambios de `led.pin_*`, `led.freq_hz`, `sensor.*.mux` reinician el LED/sensores.
 `GET /` → `index.html`; `/app.js`; `/app.css` (embebidos en el binario).
 
 
-## 8. Estado de implementación
+## 8. Calibración (componente `calibration`)
+
+Antes de medir muestras se caracterizan los dos extremos del instrumento. Con las dos calibraciones, el actuador (LED) y los
+sensores quedan descritos por magnitudes físicas y no por valores nominales de hoja de datos.
+
+### 8.1 Sensores — monocromador
+
+El monocromador se opera a mano o con su propio software: la app indica la λ, el operador la pone, apunta el haz a un sensor y
+pide la captura; luego al otro sensor; luego avanza al siguiente paso (1, 5, 10, 25, 50 o 100 nm; rango 300–1100 nm, por defecto 380–1000).
+
+- El equipo guarda la **tabla cruda** en RAM durante la sesión (sobrevive a que el celular pierda la conexión) y la vuelca a flash al «Guardar».
+  Cada punto son 32 B: `{nm, sensor, flags(oscuro/saturado), v[14]}`. Con paso de 1 nm y dos sensores son ≈ 1250 puntos (40 KB).
+- La sesión toma una instantánea de la configuración de cada sensor (ganancia, ATIME, ASTEP). Si cambia durante la sesión, las capturas
+  se rechazan (`cfg_changed`); las curvas son comparables solo con la misma configuración.
+- Punto **oscuro** (haz tapado) por sensor: se resta de todos los canales.
+- El navegador deriva por canal: pico (con refinamiento parabólico), **centroide**, **FWHM** (interpolado a media altura), señal máxima y cuentas
+  normalizadas (cuentas / (ganancia × tint)); más la curva de respuesta resampleada a una grilla de 5 nm (350–1000 nm) en milésimas. Se puede
+  cargar la potencia relativa del monocromador para corregir la respuesta, y el ancho de banda de la rendija para corregir el FWHM.
+- El FWHM se marca como poco confiable si la banda queda recortada por el rango medido o si el paso es mayor que la mitad del ancho.
+- Con la calibración vigente, `META[id][i].nm` (longitud de onda de cada canal en gráficos e informes) pasa a ser el centroide medido.
+
+### 8.2 LEDs — espectrómetro de referencia
+
+La app enciende cada color con un PWM (`/api/led` con `raw: true`, que ignora la linealización); con el espectrómetro calibrado se mide el LED
+donde irá la muestra y se carga el archivo exportado (CSV/TXT, columnas nm y valor; tolera `;`, tabulaciones, coma decimal y encabezados).
+Pasos: apagado (fondo del espectrómetro), cada color × niveles de PWM (por defecto 5, 10, 20 … 100 %) y, opcionalmente, blanco R+G+B.
+
+- Por nivel: potencia integrada P (trapecio sobre los datos originales, menos el fondo), pico, centroide y FWHM.
+- Por color: curva `f(PWM) = P / P(100 %)`, desvío máximo respecto de la recta, corrimiento del centroide entre niveles y espectro a 100 % en grilla.
+- **Tabla de linealización**: `inv[c][k]` = PWM % que da el (10·k) % de la potencia óptica de 100 %, `k = 0..10` (inversa monótona, interpolada).
+  El equipo la guarda y la aplica en `led_ctrl_set`: con la linealización activa, los pasos de la secuencia en % son **potencia óptica relativa**
+  y no ciclo de trabajo. El tope `led.max_pct` se aplica siempre sobre el PWM final.
+
+### 8.3 Cobertura LED × canal
+
+`C[j][k] = Σ R_k(λ)·E_j(λ) / Σ E_j(λ)` (R normalizada a su pico): qué fracción de la luz de cada LED ve cada canal. Indica con qué pasos de la
+secuencia es medible cada longitud de onda (por debajo de ≈ 5 % el canal casi no recibe luz).
+
+### 8.4 Almacenamiento
+
+NVS (24 KB) no alcanza para la tabla cruda, por eso se agrega una partición de datos `calib` (subtipo `0x40`, 192 KB en `0x190000`) en `partitions.csv`.
+Las tres primeras particiones son idénticas a `partitions_singleapp_large.csv`: NVS y app no se mueven y **no se pierden redes ni estudios**.
+
+| Región | Offset | Tamaño | Contenido |
+|---|---|---|---|
+| `CAL_REG_SENSOR_RAW` | 0x00000 | 80 KB | tabla cruda del monocromador (binario) |
+| `CAL_REG_SENSOR_DOC` | 0x14000 | 32 KB | resultados de sensores (JSON armado por el navegador) |
+| `CAL_REG_LED_DOC` | 0x1C000 | 32 KB | resultados de LEDs (JSON armado por el navegador) |
+| `CAL_REG_LED_LUT` | 0x24000 | 4 KB | tabla de linealización (binario, la lee `main` al arrancar) |
+
+Cada región lleva cabecera `{magic, len, crc32}`; la cabecera se escribe al final, así que un corte de energía deja la región inválida y no corrupta.
+Si el firmware no encuentra la partición, la API responde `no_partition` y la interfaz lo avisa.
+
+### 8.5 API
+
+| Método y ruta | Descripción |
+|---|---|
+| `GET /api/cal/status` | `storage`, `session{active,start,end,step,as7343,as7341,avg,ts,count,cfg[]}`, `saved{valid,…}`, `sensor_doc`, `led_doc`, `lut{saved,enabled}`, `max_pct` |
+| `POST /api/cal/sensor/start` | `{start,end,step,avg,as7343,as7341,ts}` o `{resume:true}`; apaga el LED; devuelve el estado |
+| `POST /api/cal/sensor/capture` | `{sensor:"as7343"\|"as7341", nm, dark}` → `{ok, point:{sensor,nm,dark,sat,v[]}}` |
+| `POST /api/cal/sensor/remove` | `{sensor, nm, dark}` |
+| `POST /api/cal/sensor/save` / `end` | volcar la tabla a flash / cerrar la sesión en RAM |
+| `GET /api/cal/sensor` | tabla completa (sesión o flash), enviada por tramos |
+| `GET\|POST /api/cal/doc?kind=sensor\|led` | documento JSON de resultados (≤ 32 KB; el equipo solo lo guarda) |
+| `GET\|POST /api/cal/led/lut` | `{enabled, r, g, b}` con 11 valores `"0,19,32,…"` cada uno; sin r/g/b solo cambia `enabled` |
+| `POST /api/cal/clear` | `{kind: sensor_raw\|sensor_doc\|led_doc\|lut}` |
+| `POST /api/led` | acepta `raw:true` (PWM directo, sin linealización) |
+| `GET /api/status` | agrega `cal{sensor,led,lut,session}` |
+
+Errores específicos: `busy` (hay un estudio en curso), `cfg_changed`, `too_big`, `no_mem`, `no_partition`.
+
+### 8.6 Informe periódico por el puerto serie
+
+`main` crea la tarea `status_log` que cada `STATUS_LOG_PERIOD_S` (en `main/inc/app_config.h`, 10 s; 0 la desactiva) imprime con el tag `ESTADO`:
+estado de la estación (SSID, IP, RSSI), del AP (SSID, IP, clientes), del estudio, tiempo activo y heap libre.
+
+## 9. Estado de implementación
 
 | Parte | Estado |
 |---|---|
 | Drivers, mux, `sensor_hub`, `led_ctrl`, `app_settings`, `study_engine`, `wifi_manager`, `json_lite` | Implementados |
 | `web_server` (24 rutas del §7 + estáticos embebidos) y `main` (arranque en `boot_task`) | Implementados, **sin probar en la placa** |
 | Interfaz `www/` | Implementada (probada con `tools/mock_server.js`) |
-| Pendiente | Medición de batería, timeout de inactividad del AP, portal cautivo con DNS, validación del PWM contra el rizado real |
+| `calibration` (§8), módulo Calibración de la interfaz, `/api/cal/*`, linealización en `led_ctrl`, log serie | Implementados; interfaz y lógica de almacenamiento probadas en PC, **sin probar en la placa** |
+| Pendiente | Medición de batería, timeout de inactividad del AP, portal cautivo con DNS, validación del PWM contra el rizado real; usar la calibración para reconstruir el espectro de transmitancia (deconvolución con R_k·E_j) |
 
 Notas de integración: el nombre del host mDNS se aplica al obtener IP (un cambio de `net.hostname` rige tras reiniciar);
 `main` ya no usa `keys.h` ni credenciales fijas (las redes se cargan desde la app y quedan en NVS).

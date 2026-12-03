@@ -10,6 +10,9 @@
 #include "freertos/task.h"
 
 #include "app_settings.h"
+#include "calib_led.h"
+#include "calib_sensor.h"
+#include "calib_store.h"
 #include "json_lite.h"
 #include "led_ctrl.h"
 #include "sensor_hub.h"
@@ -28,9 +31,21 @@ static const char *TAG = "WEB";
 
 static httpd_handle_t s_server;
 
+/* Estado de la calibracion en flash (cacheado: verificar CRC en cada sondeo seria caro). */
+static struct { bool raw, sensor_doc, led_doc, lut; } s_cal;
+
+static void cal_refresh(void)
+{
+    s_cal.raw        = calsens_saved_info(NULL);
+    s_cal.sensor_doc = calib_store_size(CAL_REG_SENSOR_DOC, NULL) == ESP_OK;
+    s_cal.led_doc    = calib_store_size(CAL_REG_LED_DOC, NULL) == ESP_OK;
+    s_cal.lut        = calib_led_get(NULL, NULL);
+}
+
 /* Archivos embebidos (EMBED_TXTFILES en CMakeLists.txt, terminados en NUL). */
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char app_js_start[]     asm("_binary_app_js_start");
+extern const char calib_js_start[]   asm("_binary_calib_js_start");
 extern const char app_css_start[]    asm("_binary_app_css_start");
 
 static const char *const ROLE_STR[3] = { "none", "t180", "f90" };
@@ -161,6 +176,7 @@ static esp_err_t send_static(httpd_req_t *req, const char *type, const char *dat
 
 static esp_err_t h_index(httpd_req_t *req) { return send_static(req, "text/html; charset=utf-8", index_html_start); }
 static esp_err_t h_js(httpd_req_t *req)    { return send_static(req, "application/javascript; charset=utf-8", app_js_start); }
+static esp_err_t h_calib_js(httpd_req_t *req) { return send_static(req, "application/javascript; charset=utf-8", calib_js_start); }
 static esp_err_t h_css(httpd_req_t *req)   { return send_static(req, "text/css; charset=utf-8", app_css_start); }
 
 static esp_err_t h_favicon(httpd_req_t *req)
@@ -259,6 +275,14 @@ static esp_err_t h_status(httpd_req_t *req)
     jw_kv_i64(&w, "ts", bts);
     jw_obj_end(&w);
 
+    jw_key(&w, "cal");
+    jw_obj_begin(&w);
+    jw_kv_bool(&w, "sensor", s_cal.sensor_doc);
+    jw_kv_bool(&w, "led", s_cal.led_doc);
+    jw_kv_bool(&w, "lut", led_ctrl_lut_enabled());
+    jw_kv_bool(&w, "session", calsens_active());
+    jw_obj_end(&w);
+
     jw_kv_num(&w, "studies", study_store_count());
     jw_obj_end(&w);
     return json_done(req, S200, b, &w);
@@ -311,9 +335,12 @@ static esp_err_t h_led(httpd_req_t *req)
         double d;
         if (jl_get_num(&j, K[i], &d)) v[i] = (uint8_t)(d < 0 ? 0 : (d > 100 ? 100 : d + 0.5));
     }
+    bool raw = false;
+    jl_get_bool(&j, "raw", &raw);             /* raw: PWM directo, sin linealizacion (calibracion de LEDs) */
     jl_free(&j);
-    led_ctrl_set(v[0], v[1], v[2]);
-    led_ctrl_get(&v[0], &v[1], &v[2]);        /* valores efectivos (con tope) */
+    if (raw) led_ctrl_set_raw(v[0], v[1], v[2]);
+    else led_ctrl_set(v[0], v[1], v[2]);
+    led_ctrl_get(&v[0], &v[1], &v[2]);        /* valores pedidos */
 
     char buf[96];
     jw_t w;
@@ -701,6 +728,363 @@ static esp_err_t h_reboot(httpd_req_t *req)
     return ESP_OK;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Calibracion (docs/ARQUITECTURA.md §9)                              */
+/* ------------------------------------------------------------------ */
+
+#define CAL_BODY_MAX  (32 * 1024)
+
+static int sens_idx(const char *id)
+{
+    if (!id) return -1;
+    if (strcmp(id, "as7343") == 0) return SENS_AS7343;
+    if (strcmp(id, "as7341") == 0) return SENS_AS7341;
+    return -1;
+}
+
+static esp_err_t cal_fail(httpd_req_t *req, esp_err_t r)
+{
+    switch (r) {
+    case ESP_ERR_INVALID_STATE:   return send_err(req, S409, "busy", "Hay un estudio en curso");
+    case CAL_ERR_CFG_CHANGED:     return send_err(req, S409, "cfg_changed", "Cambió la configuración de los sensores: reiniciá la calibración");
+    case ESP_ERR_INVALID_ARG:     return send_err(req, S400, "bad_request", "Parámetros inválidos");
+    case ESP_ERR_INVALID_SIZE:    return send_err(req, S400, "too_big", "Demasiados datos para la memoria del equipo");
+    case ESP_ERR_NO_MEM:          return send_err(req, S500, "no_mem", "Sin memoria (o tabla llena)");
+    case ESP_ERR_NOT_FOUND:
+        if (!calib_store_available()) return send_err(req, S500, "no_partition", "Falta la partición \"calib\": revisá partitions.csv y volvé a cargar el firmware");
+        return send_err(req, S404, "not_found", "No hay calibración / sesión activa");
+    default: return send_err(req, S500, "cal_failed", esp_err_to_name(r));
+    }
+}
+
+static void write_cal_params(jw_t *w, const cal_hdr_t *h)
+{
+    jw_kv_num(w, "start", h->start_nm);
+    jw_kv_num(w, "end", h->end_nm);
+    jw_kv_num(w, "step", h->step_nm);
+    jw_kv_bool(w, "as7343", h->sensor_mask & 1);
+    jw_kv_bool(w, "as7341", h->sensor_mask & 2);
+    jw_kv_num(w, "avg", h->avg);
+    jw_kv_i64(w, "ts", h->ts);
+    jw_kv_num(w, "count", h->count);
+    jw_key(w, "cfg");
+    jw_arr_begin(w);
+    for (int i = 0; i < SENS_COUNT; i++) {
+        jw_obj_begin(w);
+        jw_kv_str(w, "id", SENS_ID[i]);
+        jw_kv_num(w, "gain", h->cfg[i].gain);
+        jw_kv_num(w, "atime", h->cfg[i].atime);
+        jw_kv_num(w, "astep", h->cfg[i].astep);
+        jw_obj_end(w);
+    }
+    jw_arr_end(w);
+}
+
+static esp_err_t h_cal_status(httpd_req_t *req)
+{
+    jw_t w;
+    char *b = json_begin(&w, 1536);
+    if (!b) return err_nomem(req);
+    cal_hdr_t h;
+    bool en = false;
+    jw_obj_begin(&w);
+    jw_kv_bool(&w, "storage", calib_store_available());
+
+    jw_key(&w, "session");
+    jw_obj_begin(&w);
+    bool act = calsens_active();
+    jw_kv_bool(&w, "active", act);
+    if (act && calsens_get_header(&h) == ESP_OK) write_cal_params(&w, &h);
+    jw_obj_end(&w);
+
+    jw_key(&w, "saved");
+    jw_obj_begin(&w);
+    bool sv = calsens_saved_info(&h);
+    jw_kv_bool(&w, "valid", sv);
+    if (sv) write_cal_params(&w, &h);
+    jw_obj_end(&w);
+
+    cal_refresh();
+    jw_kv_bool(&w, "sensor_doc", s_cal.sensor_doc);
+    jw_kv_bool(&w, "led_doc", s_cal.led_doc);
+    jw_key(&w, "lut");
+    jw_obj_begin(&w);
+    bool have = calib_led_get(NULL, &en);
+    jw_kv_bool(&w, "saved", have);
+    jw_kv_bool(&w, "enabled", led_ctrl_lut_enabled());
+    jw_obj_end(&w);
+    app_cfg_t ac;
+    app_settings_get(&ac);
+    jw_kv_num(&w, "max_pct", ac.led.max_pct);
+    jw_obj_end(&w);
+    return json_done(req, S200, b, &w);
+}
+
+static esp_err_t h_cal_sensor_start(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    calsens_params_t p = { .start_nm = 380, .end_nm = 1000, .step_nm = 10, .sensor_mask = 3, .avg = 5 };
+    double d;
+    bool resume = false, on;
+    if (jl_get_num(&j, "start", &d)) p.start_nm = (uint16_t)d;
+    if (jl_get_num(&j, "end", &d))   p.end_nm = (uint16_t)d;
+    if (jl_get_num(&j, "step", &d))  p.step_nm = (uint16_t)d;
+    if (jl_get_num(&j, "avg", &d))   p.avg = (uint8_t)(d < 1 ? 1 : d > 16 ? 16 : d);
+    p.sensor_mask = 0;
+    on = true; jl_get_bool(&j, "as7343", &on); if (on) p.sensor_mask |= 1;
+    on = true; jl_get_bool(&j, "as7341", &on); if (on) p.sensor_mask |= 2;
+    p.ts = body_ts(&j);
+    jl_get_bool(&j, "resume", &resume);
+    jl_free(&j);
+
+    esp_err_t r = calsens_start(&p, resume);
+    if (r != ESP_OK) return cal_fail(req, r);
+    return h_cal_status(req);
+}
+
+static esp_err_t h_cal_sensor_capture(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    const char *sid = NULL;
+    double nm = 0;
+    bool dark = false;
+    jl_get_str(&j, "sensor", &sid);
+    jl_get_num(&j, "nm", &nm);
+    jl_get_bool(&j, "dark", &dark);
+    int s = sens_idx(sid);
+    jl_free(&j);
+    if (s < 0) return send_err(req, S400, "bad_request", "Sensor inválido");
+
+    cal_point_t pt;
+    esp_err_t r = calsens_capture(s, dark, (uint16_t)nm, &pt);
+    if (r != ESP_OK) return cal_fail(req, r);
+
+    jw_t w;
+    char *b = json_begin(&w, 384);
+    if (!b) return err_nomem(req);
+    jw_obj_begin(&w);
+    jw_kv_bool(&w, "ok", true);
+    jw_key(&w, "point");
+    jw_obj_begin(&w);
+    jw_kv_str(&w, "sensor", SENS_ID[s]);
+    jw_kv_num(&w, "nm", pt.nm);
+    jw_kv_bool(&w, "dark", dark);
+    jw_kv_bool(&w, "sat", pt.flags & CALP_SAT);
+    jw_key(&w, "v");
+    jw_u16_arr(&w, pt.v, study_channels(s));
+    jw_obj_end(&w);
+    jw_obj_end(&w);
+    return json_done(req, S200, b, &w);
+}
+
+static esp_err_t h_cal_sensor_remove(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    const char *sid = NULL;
+    double nm = 0;
+    bool dark = false;
+    jl_get_str(&j, "sensor", &sid);
+    jl_get_num(&j, "nm", &nm);
+    jl_get_bool(&j, "dark", &dark);
+    int s = sens_idx(sid);
+    jl_free(&j);
+    if (s < 0) return send_err(req, S400, "bad_request", "Sensor inválido");
+    esp_err_t r = calsens_remove(s, dark, (uint16_t)nm);
+    return r == ESP_OK ? send_ok(req, S200) : cal_fail(req, r);
+}
+
+static esp_err_t h_cal_sensor_save(httpd_req_t *req)
+{
+    esp_err_t r = calsens_save();
+    cal_refresh();
+    return r == ESP_OK ? send_ok(req, S200) : cal_fail(req, r);
+}
+
+static esp_err_t h_cal_sensor_end(httpd_req_t *req)
+{
+    calsens_end();
+    return send_ok(req, S200);
+}
+
+/* Tabla cruda completa, en tramos (puede pasar de 100 KB con paso de 1 nm). */
+static esp_err_t h_cal_sensor_get(httpd_req_t *req)
+{
+    cal_hdr_t h;
+    cal_src_t src = calsens_source();
+    if (src == CAL_SRC_NONE || calsens_get_header(&h) != ESP_OK) return cal_fail(req, ESP_ERR_NOT_FOUND);
+
+    char *buf = malloc(1400);
+    if (!buf) return err_nomem(req);
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+
+    int n = snprintf(buf, 1400,
+        "{\"source\":\"%s\",\"start\":%u,\"end\":%u,\"step\":%u,\"as7343\":%s,\"as7341\":%s,\"avg\":%u,\"ts\":%lld,"
+        "\"cfg\":[{\"id\":\"as7343\",\"gain\":%u,\"atime\":%u,\"astep\":%u},{\"id\":\"as7341\",\"gain\":%u,\"atime\":%u,\"astep\":%u}],"
+        "\"count\":%u,\"points\":[",
+        src == CAL_SRC_RAM ? "ram" : "flash", h.start_nm, h.end_nm, h.step_nm,
+        (h.sensor_mask & 1) ? "true" : "false", (h.sensor_mask & 2) ? "true" : "false", h.avg, (long long)h.ts,
+        h.cfg[0].gain, h.cfg[0].atime, h.cfg[0].astep, h.cfg[1].gain, h.cfg[1].atime, h.cfg[1].astep,
+        (unsigned)h.count);
+
+    esp_err_t ret = ESP_OK;
+    for (uint32_t i = 0; i < h.count && ret == ESP_OK; i++) {
+        cal_point_t pt;
+        if (calsens_get_point(i, &pt) != ESP_OK) break;
+        n += snprintf(buf + n, 1400 - n, "%s{\"n\":%u,\"s\":%u,\"f\":%u,\"v\":[", i ? "," : "", pt.nm, pt.sensor, pt.flags);
+        int nc = study_channels(pt.sensor);
+        for (int c = 0; c < nc; c++) n += snprintf(buf + n, 1400 - n, "%s%u", c ? "," : "", pt.v[c]);
+        n += snprintf(buf + n, 1400 - n, "]}");
+        if (n > 1000) { ret = httpd_resp_send_chunk(req, buf, n); n = 0; }
+    }
+    if (ret == ESP_OK) {
+        n += snprintf(buf + n, 1400 - n, "]}");
+        ret = httpd_resp_send_chunk(req, buf, n);
+    }
+    if (ret == ESP_OK) ret = httpd_resp_send_chunk(req, NULL, 0);
+    free(buf);
+    return ret;
+}
+
+static bool doc_kind(httpd_req_t *req, cal_region_t *r)
+{
+    char q[48], v[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK) return false;
+    if (httpd_query_key_value(q, "kind", v, sizeof(v)) != ESP_OK) return false;
+    if (strcmp(v, "sensor") == 0) { *r = CAL_REG_SENSOR_DOC; return true; }
+    if (strcmp(v, "led") == 0)    { *r = CAL_REG_LED_DOC; return true; }
+    return false;
+}
+
+/* Documentos de calibracion: JSON opaco que arma el navegador (el equipo solo lo guarda). */
+static esp_err_t h_cal_doc_get(httpd_req_t *req)
+{
+    cal_region_t reg;
+    if (!doc_kind(req, &reg)) return send_err(req, S400, "bad_request", "Falta kind=sensor|led");
+    size_t len = 0;
+    esp_err_t r = calib_store_size(reg, &len);
+    if (r != ESP_OK) return cal_fail(req, r);
+    char *buf = malloc(len + 1);
+    if (!buf) return err_nomem(req);
+    r = calib_store_read(reg, buf, len, &len);
+    if (r != ESP_OK) { free(buf); return cal_fail(req, r); }
+    esp_err_t ret = send_json(req, S200, buf, len);
+    free(buf);
+    return ret;
+}
+
+static esp_err_t h_cal_doc_post(httpd_req_t *req)
+{
+    cal_region_t reg;
+    if (!doc_kind(req, &reg)) return send_err(req, S400, "bad_request", "Falta kind=sensor|led");
+    size_t total = req->content_len;
+    if (total < 2) return send_err(req, S400, "bad_request", "Cuerpo vacío");
+    if (total > calib_store_capacity(reg)) return send_err(req, S400, "too_big", "El documento no entra en la memoria del equipo");
+
+    char *buf = malloc(total);
+    if (!buf) return err_nomem(req);
+    size_t got = 0;
+    int idle = 0;
+    while (got < total) {
+        int r = httpd_req_recv(req, buf + got, total - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && ++idle < 8) continue;
+        if (r <= 0) { free(buf); return send_err(req, S400, "bad_request", "Cuerpo incompleto"); }
+        got += (size_t)r;
+    }
+    if (buf[0] != '{' || buf[total - 1] != '}') { free(buf); return send_err(req, S400, "bad_json", "Se espera un objeto JSON"); }
+    esp_err_t r = calib_store_write(reg, buf, total);
+    free(buf);
+    cal_refresh();
+    return r == ESP_OK ? send_ok(req, S200) : cal_fail(req, r);
+}
+
+/* "0,12,25,..." -> 11 valores. */
+static bool parse_lut(const char *s, uint8_t out[LED_LUT_POINTS])
+{
+    if (!s) return false;
+    for (int k = 0; k < LED_LUT_POINTS; k++) {
+        char *end = NULL;
+        long v = strtol(s, &end, 10);
+        if (end == s || v < 0 || v > 100) return false;
+        out[k] = (uint8_t)v;
+        s = end;
+        if (k < LED_LUT_POINTS - 1) { if (*s != ',') return false; s++; }
+    }
+    return *s == '\0';
+}
+
+static void write_lut(jw_t *w, const uint8_t inv[3][LED_LUT_POINTS], bool saved, bool enabled)
+{
+    static const char *const K[3] = { "r", "g", "b" };
+    jw_kv_bool(w, "saved", saved);
+    jw_kv_bool(w, "enabled", enabled);
+    if (!saved) return;
+    for (int c = 0; c < 3; c++) {
+        char t[LED_LUT_POINTS * 4 + 1];
+        int n = 0;
+        for (int k = 0; k < LED_LUT_POINTS; k++) n += snprintf(t + n, sizeof(t) - n, "%s%u", k ? "," : "", inv[c][k]);
+        jw_kv_str(w, K[c], t);
+    }
+}
+
+static esp_err_t h_cal_lut_get(httpd_req_t *req)
+{
+    uint8_t inv[3][LED_LUT_POINTS];
+    bool en = false;
+    bool saved = calib_led_get(inv, &en);
+    jw_t w;
+    char *b = json_begin(&w, 384);
+    if (!b) return err_nomem(req);
+    jw_obj_begin(&w);
+    write_lut(&w, inv, saved, led_ctrl_lut_enabled());
+    jw_obj_end(&w);
+    return json_done(req, S200, b, &w);
+}
+
+/* {"enabled":true, "r":"0,..", "g":"..", "b":".."}  -- sin r/g/b solo cambia "enabled". */
+static esp_err_t h_cal_lut_post(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    bool en = true;
+    jl_get_bool(&j, "enabled", &en);
+    const char *rs = NULL, *gs = NULL, *bs = NULL;
+    jl_get_str(&j, "r", &rs);
+    jl_get_str(&j, "g", &gs);
+    jl_get_str(&j, "b", &bs);
+
+    esp_err_t r;
+    if (rs || gs || bs) {
+        uint8_t inv[3][LED_LUT_POINTS];
+        if (!parse_lut(rs, inv[0]) || !parse_lut(gs, inv[1]) || !parse_lut(bs, inv[2])) {
+            jl_free(&j);
+            return send_err(req, S400, "bad_request", "La tabla debe tener 11 valores 0-100 por canal");
+        }
+        r = calib_led_set_lut(inv, en);
+    } else {
+        r = calib_led_enable(en);
+    }
+    jl_free(&j);
+    cal_refresh();
+    if (r != ESP_OK) return cal_fail(req, r);
+    return h_cal_lut_get(req);
+}
+
+static esp_err_t h_cal_clear(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    const char *k = NULL;
+    jl_get_str(&j, "kind", &k);
+    esp_err_t r = ESP_ERR_INVALID_ARG;
+    if (k && strcmp(k, "sensor_raw") == 0)      { calsens_end(); r = calib_store_erase(CAL_REG_SENSOR_RAW); }
+    else if (k && strcmp(k, "sensor_doc") == 0) r = calib_store_erase(CAL_REG_SENSOR_DOC);
+    else if (k && strcmp(k, "led_doc") == 0)    r = calib_store_erase(CAL_REG_LED_DOC);
+    else if (k && strcmp(k, "lut") == 0)        { r = calib_store_erase(CAL_REG_LED_LUT); led_ctrl_set_lut(NULL, false); }
+    jl_free(&j);
+    cal_refresh();
+    return r == ESP_OK ? send_ok(req, S200) : cal_fail(req, r);
+}
+
 /* ------------------------------------------------------------------ */
 /* Tabla de rutas                                                     */
 /* ------------------------------------------------------------------ */
@@ -708,6 +1092,7 @@ static esp_err_t h_reboot(httpd_req_t *req)
 static const httpd_uri_t ROUTES[] = {
     { .uri = "/",                   .method = HTTP_GET,    .handler = h_index },
     { .uri = "/app.js",             .method = HTTP_GET,    .handler = h_js },
+    { .uri = "/calib.js",           .method = HTTP_GET,    .handler = h_calib_js },
     { .uri = "/app.css",            .method = HTTP_GET,    .handler = h_css },
     { .uri = "/favicon.ico",        .method = HTTP_GET,    .handler = h_favicon },
     { .uri = "/api/status",         .method = HTTP_GET,    .handler = h_status },
@@ -730,11 +1115,25 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/api/wifi/delete",    .method = HTTP_POST,   .handler = h_wifi_delete },
     { .uri = "/api/wifi/connect",   .method = HTTP_POST,   .handler = h_wifi_connect },
     { .uri = "/api/system/reboot",  .method = HTTP_POST,   .handler = h_reboot },
+    { .uri = "/api/cal/status",         .method = HTTP_GET,  .handler = h_cal_status },
+    { .uri = "/api/cal/sensor",         .method = HTTP_GET,  .handler = h_cal_sensor_get },
+    { .uri = "/api/cal/sensor/start",   .method = HTTP_POST, .handler = h_cal_sensor_start },
+    { .uri = "/api/cal/sensor/capture", .method = HTTP_POST, .handler = h_cal_sensor_capture },
+    { .uri = "/api/cal/sensor/remove",  .method = HTTP_POST, .handler = h_cal_sensor_remove },
+    { .uri = "/api/cal/sensor/save",    .method = HTTP_POST, .handler = h_cal_sensor_save },
+    { .uri = "/api/cal/sensor/end",     .method = HTTP_POST, .handler = h_cal_sensor_end },
+    { .uri = "/api/cal/doc",            .method = HTTP_GET,  .handler = h_cal_doc_get },
+    { .uri = "/api/cal/doc",            .method = HTTP_POST, .handler = h_cal_doc_post },
+    { .uri = "/api/cal/led/lut",        .method = HTTP_GET,  .handler = h_cal_lut_get },
+    { .uri = "/api/cal/led/lut",        .method = HTTP_POST, .handler = h_cal_lut_post },
+    { .uri = "/api/cal/clear",          .method = HTTP_POST, .handler = h_cal_clear },
 };
 
 esp_err_t web_server_start(void)
 {
     if (s_server) return ESP_OK;
+
+    cal_refresh();
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;

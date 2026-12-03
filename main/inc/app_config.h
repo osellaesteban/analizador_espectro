@@ -13,4 +13,7 @@
 #define I2C_MASTER_FREQ_HZ     400000
 #define I2C_MASTER_NUM         0
 
+/* Periodo del informe de estado por el puerto serie (segundos). 0 = desactivado. */
+#define STATUS_LOG_PERIOD_S   10
+
 #endif // APP_CONFIG_H

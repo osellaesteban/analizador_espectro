@@ -241,15 +241,135 @@ function readBody(req) {
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+
+// ---------------------------------------------------------------- calibración (simulada)
+const CAL_NOM = {
+  as7343: [405, 425, 450, 475, 515, 550, 555, 600, 640, 690, 745, 855, null, null],
+  as7341: [415, 445, 480, 515, 555, 590, 630, 680, null, 910],
+};
+const CAL_STORE_MAX = 2500;
+let cal = { session: null, saved: null, sensorDoc: null, ledDoc: null, lut: null };
+function calCfg() {
+  return ['as7343', 'as7341'].map((id) => ({ id, gain: cfg[`sensor.${id}.gain`], atime: cfg[`sensor.${id}.atime`], astep: cfg[`sensor.${id}.astep`] }));
+}
+function calParams(t) {
+  return { start: t.start, end: t.end, step: t.step, as7343: t.as7343, as7341: t.as7341, avg: t.avg, ts: t.ts, count: t.points.length, cfg: t.cfg };
+}
+function calSim(id, c, nm) {                                  // respuesta gaussiana por canal (señal del monocromador ~ constante)
+  const nom = CAL_NOM[id][c], clr = nom == null;
+  const cen = clr ? 600 : nom, sig = clr ? 160 : (id === 'as7343' ? 14 : 15) + (c % 3);
+  const amp = 30000 / Math.pow(2, 5 - cfg[`sensor.${id}.gain`]) * (clr ? 1.8 : 1);
+  return Math.round(Math.min(65535, amp * Math.exp(-Math.pow(nm - cen, 2) / (2 * sig * sig)) + 6 + Math.random() * 3));
+}
+function calStatus() {
+  const lutSaved = !!cal.lut;
+  return {
+    storage: true,
+    session: cal.session ? Object.assign({ active: true }, calParams(cal.session)) : { active: false },
+    saved: cal.saved ? Object.assign({ valid: true }, calParams(cal.saved)) : { valid: false },
+    sensor_doc: !!cal.sensorDoc, led_doc: !!cal.ledDoc,
+    lut: { saved: lutSaved, enabled: lutSaved && cal.lut.enabled }, max_pct: cfg['led.max_pct'],
+  };
+}
+async function calApi(req, res, u, p, m) {
+  if (p === '/api/cal/status' && m === 'GET') return send(res, 200, calStatus());
+  if (p === '/api/cal/sensor/start' && m === 'POST') {
+    const b = (await readBody(req)) || {};
+    if (b.resume) {
+      if (!cal.saved) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+      cal.session = JSON.parse(JSON.stringify(cal.saved));
+    } else {
+      const as7343 = b.as7343 !== false, as7341 = b.as7341 !== false;
+      const t = { start: b.start | 0, end: b.end | 0, step: b.step | 0, as7343, as7341, avg: b.avg | 0 || 5, ts: b.ts || Date.now(), cfg: calCfg(), points: [] };
+      if (t.start < 300 || t.end > 1100 || t.end < t.start || t.step < 1 || !(as7343 || as7341)) return err(res, 400, 'bad_request', 'Parámetros inválidos');
+      if (((t.end - t.start) / t.step + 2) * (as7343 + as7341) > CAL_STORE_MAX) return err(res, 400, 'too_big', 'Demasiados datos para la memoria del equipo');
+      cal.session = t;
+    }
+    return send(res, 200, calStatus());
+  }
+  if (p === '/api/cal/sensor/capture' && m === 'POST') {
+    const b = (await readBody(req)) || {};
+    if (task) return err(res, 409, 'busy', 'Hay un estudio en curso');
+    const t = cal.session;
+    if (!t) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    const si = b.sensor === 'as7343' ? 0 : b.sensor === 'as7341' ? 1 : -1;
+    if (si < 0 || !(si === 0 ? t.as7343 : t.as7341)) return err(res, 400, 'bad_request', 'Sensor inválido');
+    const cc = calCfg()[si];
+    if (cc.gain !== t.cfg[si].gain || cc.atime !== t.cfg[si].atime || cc.astep !== t.cfg[si].astep) return err(res, 409, 'cfg_changed', 'Cambió la configuración de los sensores: reiniciá la calibración');
+    await sleep(400);
+    const id = b.sensor, n = si === 0 ? 14 : 10, dark = !!b.dark, nm = dark ? 0 : b.nm | 0;
+    const v = Array.from({ length: n }, (_, c) => (dark ? 4 + Math.round(Math.random() * 3) : calSim(id, c, nm)));
+    const sat = v.some((x) => x >= 65000);
+    t.points = t.points.filter((q) => !(q.s === si && (dark ? q.f & 1 : !(q.f & 1) && q.n === nm)));
+    t.points.push({ n: nm, s: si, f: (dark ? 1 : 0) | (sat ? 2 : 0), v });
+    return send(res, 200, { ok: true, point: { sensor: id, nm, dark, sat, v } });
+  }
+  if (p === '/api/cal/sensor/remove' && m === 'POST') {
+    const b = (await readBody(req)) || {};
+    if (!cal.session) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    const si = b.sensor === 'as7343' ? 0 : 1, before = cal.session.points.length;
+    cal.session.points = cal.session.points.filter((q) => !(q.s === si && (b.dark ? q.f & 1 : q.n === (b.nm | 0))));
+    return cal.session.points.length < before ? send(res, 200, { ok: true }) : err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+  }
+  if (p === '/api/cal/sensor/save' && m === 'POST') {
+    if (!cal.session) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    cal.saved = JSON.parse(JSON.stringify(cal.session));
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/cal/sensor/end' && m === 'POST') { cal.session = null; return send(res, 200, { ok: true }); }
+  if (p === '/api/cal/sensor' && m === 'GET') {
+    const t = cal.session || cal.saved;
+    if (!t) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    return send(res, 200, Object.assign({ source: cal.session ? 'ram' : 'flash' }, calParams(t), { points: t.points }));
+  }
+  if (p === '/api/cal/doc' && m === 'GET') {
+    const d = u.query.kind === 'sensor' ? cal.sensorDoc : u.query.kind === 'led' ? cal.ledDoc : null;
+    if (!d) return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end(d);
+  }
+  if (p === '/api/cal/doc' && m === 'POST') {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    if (body.length > 32 * 1024 - 16) return err(res, 400, 'too_big', 'El documento no entra en la memoria del equipo');
+    try { JSON.parse(body); } catch (e) { return err(res, 400, 'bad_json', 'Se espera un objeto JSON'); }
+    if (u.query.kind === 'sensor') cal.sensorDoc = body; else if (u.query.kind === 'led') cal.ledDoc = body; else return err(res, 400, 'bad_request', 'Falta kind=sensor|led');
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/cal/led/lut' && (m === 'GET' || m === 'POST')) {
+    if (m === 'POST') {
+      const b = (await readBody(req)) || {};
+      const en = b.enabled !== false;
+      if (b.r || b.g || b.b) {
+        const ok = [b.r, b.g, b.b].every((t) => typeof t === 'string' && /^(\d{1,3},){10}\d{1,3}$/.test(t) && t.split(',').every((x) => +x <= 100));
+        if (!ok) return err(res, 400, 'bad_request', 'La tabla debe tener 11 valores 0-100 por canal');
+        cal.lut = { enabled: en, r: b.r, g: b.g, b: b.b };
+      } else if (cal.lut) cal.lut.enabled = en;
+      else return err(res, 404, 'not_found', 'No hay calibración / sesión activa');
+    }
+    return send(res, 200, cal.lut ? { saved: true, enabled: cal.lut.enabled, r: cal.lut.r, g: cal.lut.g, b: cal.lut.b } : { saved: false, enabled: false });
+  }
+  if (p === '/api/cal/clear' && m === 'POST') {
+    const b = (await readBody(req)) || {};
+    if (b.kind === 'sensor_raw') { cal.saved = null; cal.session = null; } else if (b.kind === 'sensor_doc') cal.sensorDoc = null;
+    else if (b.kind === 'led_doc') cal.ledDoc = null; else if (b.kind === 'lut') cal.lut = null; else return err(res, 400, 'bad_request', 'Parámetros inválidos');
+    return send(res, 200, { ok: true });
+  }
+  return null;
+}
+
 async function api(req, res, u) {
   const p = u.pathname, m = req.method;
   tickTask();
+  if (p.startsWith('/api/cal/')) { if ((await calApi(req, res, u, p, m)) !== null) return; }
   if (p === '/api/status' && m === 'GET') {
     return send(res, 200, {
       fw: '1.0.0-mock', uptime_s: Math.floor((Date.now() - T0) / 1000), heap: 182340 - Math.floor(Math.random() * 400),
       wifi: { mode: wifi.mode, ssid: wifi.connected ? wifi.ssid : '', ip: wifi.connected ? wifi.ip : '', rssi: wifi.connected ? wifi.rssi : 0, ap_ssid: cfg['ap.ssid'] },
       state, phase, progress, error: lastError, sensors: sensorsInfo(), led,
       blank: { valid: !!blank, stale: !!blank && blankStale, ts: blank ? blank.ts : 0 }, studies: studies.length,
+      cal: { sensor: !!cal.sensorDoc, led: !!cal.ledDoc, lut: !!(cal.lut && cal.lut.enabled), session: !!cal.session },
     });
   }
   if (p === '/api/live' && m === 'GET') {
