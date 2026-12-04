@@ -97,9 +97,9 @@ Con el equipo conectado por USB, abrir el monitor (en VS Code: *ESP-IDF: Monitor
 | `led <r> <g> <b>` / `led raw <r> <g> <b>` / `led off` | LED (con o sin linealización) |
 | `sensor read <7343\|7341> [n]` | Lectura promediada de un sensor |
 | `calsens start <desde> <hasta> <paso> [mascara] [prom]` | Inicia sesión del monocromador |
-| `calsens sweep [sensor]` | Barrido guiado: pide la longitud de onda, ENTER captura |
+| `calsens sweep [7343\|7341\|all] [noprobe] [desde_nm]` | Barrido guiado con contador. Slider AS7343 - sonda - AS7341 en serpiente; ENTER captura, `b` vuelve, `s` saltea, `q` termina. Guarda en flash cada 25 puntos y al terminar |
 | `calsens cap/dark/del/dump/info/save/end` | Captura puntual, oscuro, borrar, volcar CSV, guardar en flash |
-| `ledcal sweep <r\|g\|b\|all> [paso] [auto\|manual] [sensor\|none]` | Barrido de PWM; `manual` espera ENTER para anotar el espectrómetro de referencia |
+| `ledcal sweep <r\|g\|b\|all> [paso] [manual\|auto] [none\|7343\|7341]` | Barrido de PWM con contador; por defecto `manual` (el LED queda fijo hasta ENTER, slider en la sonda); `b` vuelve un paso |
 | `ledcal lut [on\|off]`, `ledcal lutset <r\|g\|b> <11 valores>` | Linealización de los LEDs |
 
 La consola usa el puerto configurado en `menuconfig` (*Component config → ESP System Settings → Channel for console output*): UART (conector UART de la placa) o USB-Serial-JTAG (conector USB).
