@@ -259,3 +259,9 @@ estado de la estación (SSID, IP, RSSI), del AP (SSID, IP, clientes), del estudi
 
 Notas de integración: el nombre del host mDNS se aplica al obtener IP (un cambio de `net.hostname` rige tras reiniciar);
 `main` ya no usa `keys.h` ni credenciales fijas (las redes se cargan desde la app y quedan en NVS).
+
+## 10. Botón BOOT, aviso de IP y consola serie
+
+- **AP forzado** (`wifi_manager_force_ap`): BOOT (GPIO9) mantenido `BOOT_BTN_HOLD_MS` (3 s, `main/inc/app_config.h`). Corta el intento de conexión en curso, desconecta la STA y levanta el AP. Con el AP forzado se desactivan el reintento periódico y el apagado automático; `wifi_manager_connect()` (app o consola) lo libera.
+- **Aviso de IP** (`ip_announce`): cada `IP_BEACON_PERIOD_S` (5 s), si hay STA con IP y `web_server_idle_seconds() >= IP_ANNOUNCE_IDLE_S` (30 s), broadcast UDP `ESPECTRO;ip=..;host=..;ssid=..;url=..` al puerto 48500 y línea `ANUNCIO` por serie cada 15 s. La actividad HTTP se mide estampando el tiempo en el `uri_match_fn` del servidor.
+- **Consola** (`console_cli`): `esp_console` REPL sobre la consola de menuconfig. Los barridos (`calsens sweep`, `ledcal sweep`) corren en la tarea del REPL, leen líneas con `fgets(stdin)` y usan las mismas rutinas que la API web (`calsens_*`, `calib_led_*`, `sensor_hub_*`), de modo que la tabla guardada es la misma.

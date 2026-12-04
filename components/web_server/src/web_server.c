@@ -1129,6 +1129,22 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/api/cal/clear",          .method = HTTP_POST, .handler = h_cal_clear },
 };
 
+/* Marca de la ultima peticion HTTP: el matcher de URIs se invoca en cada peticion. */
+static volatile int64_t s_last_req_us = -1;
+
+static bool uri_match_stamp(const char *tmpl, const char *uri, size_t len)
+{
+    s_last_req_us = esp_timer_get_time();
+    return httpd_uri_match_wildcard(tmpl, uri, len);
+}
+
+int32_t web_server_idle_seconds(void)
+{
+    int64_t t = s_last_req_us;
+    if (t < 0) return INT32_MAX;
+    return (int32_t)((esp_timer_get_time() - t) / 1000000);
+}
+
 esp_err_t web_server_start(void)
 {
     if (s_server) return ESP_OK;
@@ -1140,6 +1156,7 @@ esp_err_t web_server_start(void)
     cfg.max_uri_handlers = sizeof(ROUTES) / sizeof(ROUTES[0]) + 2;
     cfg.max_open_sockets = 7;
     cfg.lru_purge_enable = true;
+    cfg.uri_match_fn = uri_match_stamp;
 
     esp_err_t r = httpd_start(&s_server, &cfg);
     if (r != ESP_OK) {

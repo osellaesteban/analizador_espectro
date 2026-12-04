@@ -9,6 +9,9 @@ idf_component_register(
         app_settings
         led_ctrl
         calibration
+        console_cli
+        ip_announce
+        esp_driver_gpio
         sensor_hub
         study_engine
         wifi_manager

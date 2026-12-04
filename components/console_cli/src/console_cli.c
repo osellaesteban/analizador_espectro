@@ -1,0 +1,548 @@
+#include "console_cli.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_console.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "app_settings.h"
+#include "calib_led.h"
+#include "calib_sensor.h"
+#include "calib_store.h"
+#include "led_ctrl.h"
+#include "sensor_hub.h"
+#include "study_engine.h"
+#include "wifi_manager.h"
+
+static const char *TAG = "CLI";
+
+static const char *const CH7343[14] = { "F1","F2","FZ","F3","F4","F5","FY","FXL","F6","F7","F8","NIR","CLR1","CLR2" };
+static const char *const CH7341[10] = { "F1","F2","F3","F4","F5","F6","F7","F8","CLR","NIR" };
+
+/* ------------------------------------------------------------------ */
+/* Utilidades                                                         */
+/* ------------------------------------------------------------------ */
+
+static bool parse_int(const char *s, long lo, long hi, long *out)
+{
+    if (!s || !*s) return false;
+    char *e;
+    errno = 0;
+    long v = strtol(s, &e, 10);
+    if (errno || *e || v < lo || v > hi) return false;
+    *out = v;
+    return true;
+}
+
+/* "7343"/"as7343"/"0" -> SENS_AS7343; "7341"/"as7341"/"1" -> SENS_AS7341; "all" -> -1; error -2 */
+static int parse_sensor(const char *s)
+{
+    if (!s) return -2;
+    if (!strcasecmp(s, "all") || !strcasecmp(s, "ambos")) return -1;
+    if (!strcmp(s, "7343") || !strcasecmp(s, "as7343") || !strcmp(s, "0")) return SENS_AS7343;
+    if (!strcmp(s, "7341") || !strcasecmp(s, "as7341") || !strcmp(s, "1")) return SENS_AS7341;
+    return -2;
+}
+
+static const char *sname(int s) { return s == SENS_AS7343 ? "AS7343" : "AS7341"; }
+
+static const char *channel_name(int sensor, int i)
+{
+    return sensor == SENS_AS7343 ? CH7343[i] : CH7341[i];
+}
+
+/* Lee una linea de la consola (bloqueante). false si hubo EOF. */
+static bool ask(const char *prompt, char *buf, size_t n)
+{
+    printf("%s", prompt);
+    fflush(stdout);
+    if (!fgets(buf, (int)n, stdin)) return false;
+    size_t l = strlen(buf);
+    while (l && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
+    return true;
+}
+
+static void print_header(int sensor, const char *prefix)
+{
+    printf("%s", prefix);
+    for (int i = 0; i < study_channels(sensor); i++) printf(",%s", channel_name(sensor, i));
+    printf("\n");
+}
+
+static bool busy_check(void)
+{
+    if (study_engine_busy()) {
+        printf("Hay un estudio en curso: esperar a que termine.\n");
+        return true;
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------ */
+/* status / reboot                                                    */
+/* ------------------------------------------------------------------ */
+
+static int cmd_status(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    wifi_info_t wi;
+    wifi_manager_get_info(&wi);
+    if (wi.connected) printf("Wi-Fi : conectado a \"%s\"  IP %s  RSSI %d dBm\n", wi.ssid, wi.ip, wi.rssi);
+    else              printf("Wi-Fi : %s\n", wi.connecting ? "conectando..." : "sin conexion");
+    if (wi.ap_active) printf("AP    : \"%s\"  %s  %u cliente(s)%s\n", wi.ap_ssid, wi.ap_ip,
+                             (unsigned)wi.ap_clients, wifi_manager_ap_forced() ? "  [forzado]" : "");
+
+    for (int s = 0; s < SENS_COUNT; s++) {
+        sensor_info_t si;
+        sensor_hub_info(s, &si);
+        printf("Sensor: %s %s\n", sname(s), si.ok ? "ok" : "SIN RESPUESTA");
+    }
+    uint8_t r, g, b;
+    led_ctrl_get(&r, &g, &b);
+    printf("LED   : R%u G%u B%u %%  linealizacion %s\n", r, g, b, led_ctrl_lut_enabled() ? "ACTIVA" : "inactiva");
+
+    printf("Calib : particion %s", calib_store_available() ? "ok" : "AUSENTE");
+    cal_hdr_t h;
+    if (calsens_saved_info(&h)) printf(", tabla de sensores guardada (%u puntos)", (unsigned)h.count);
+    if (calsens_active()) printf(", sesion en RAM activa");
+    printf("\n");
+    printf("Estudio: %s\n", study_engine_busy() ? "en curso" : "reposo");
+    return 0;
+}
+
+static int cmd_reboot(int argc, char **argv)
+{
+    (void)argc; (void)argv;
+    printf("Reiniciando...\n");
+    fflush(stdout);
+    vTaskDelay(pdMS_TO_TICKS(200));
+    esp_restart();
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* wifi                                                               */
+/* ------------------------------------------------------------------ */
+
+static int cmd_wifi(int argc, char **argv)
+{
+    const char *sub = argc > 1 ? argv[1] : "status";
+
+    if (!strcmp(sub, "status")) return cmd_status(0, NULL);
+
+    if (!strcmp(sub, "list")) {
+        saved_net_t nets[NET_MAX];
+        int n = app_settings_nets_get(nets);
+        if (!n) printf("No hay redes guardadas.\n");
+        for (int i = 0; i < n; i++) printf("%d) \"%s\"%s\n", i + 1, nets[i].ssid, nets[i].last ? "  (ultima)" : "");
+        memset(nets, 0, sizeof(nets));
+        return 0;
+    }
+    if (!strcmp(sub, "scan")) {
+        wifi_scan_entry_t *e = calloc(20, sizeof(*e));
+        if (!e) { printf("Sin memoria.\n"); return 1; }
+        printf("Escaneando (3-4 s)...\n");
+        int n = wifi_manager_scan(e, 20);
+        if (n < 0) printf("Error al escanear.\n");
+        for (int i = 0; i < n; i++) printf("%3d dBm  %s  \"%s\"\n", e[i].rssi, e[i].secure ? "protegida" : "abierta   ", e[i].ssid);
+        free(e);
+        return 0;
+    }
+    if (!strcmp(sub, "add") && argc >= 3) {
+        esp_err_t r = app_settings_net_add(argv[2], argc > 3 ? argv[3] : "");
+        printf("%s\n", r == ESP_OK ? "Red guardada." : r == ESP_ERR_NO_MEM ? "Lista llena (borrar una)." : "Datos invalidos.");
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "del") && argc >= 3) {
+        esp_err_t r = app_settings_net_delete(argv[2]);
+        printf("%s\n", r == ESP_OK ? "Red borrada." : "No existe esa red.");
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "connect") && argc >= 3) {
+        esp_err_t r = wifi_manager_connect(argv[2]);
+        printf("%s\n", r == ESP_OK ? "Conectando (mirar 'wifi status')..." : "Esa red no esta guardada.");
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "ap")) {
+        wifi_manager_force_ap();
+        printf("Cortando la red y abriendo el AP propio...\n");
+        return 0;
+    }
+    printf("Uso: wifi [status|list|scan|add <ssid> [clave]|del <ssid>|connect <ssid>|ap]\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* led                                                                */
+/* ------------------------------------------------------------------ */
+
+static int cmd_led(int argc, char **argv)
+{
+    if (argc >= 2 && !strcmp(argv[1], "off")) { led_ctrl_off(); printf("LED apagado.\n"); return 0; }
+
+    int base = 1;
+    bool raw = false;
+    if (argc >= 2 && !strcmp(argv[1], "raw")) { raw = true; base = 2; }
+    long v[3];
+    if (argc == base + 3 && parse_int(argv[base], 0, 100, &v[0]) && parse_int(argv[base + 1], 0, 100, &v[1])
+        && parse_int(argv[base + 2], 0, 100, &v[2])) {
+        esp_err_t r = raw ? led_ctrl_set_raw((uint8_t)v[0], (uint8_t)v[1], (uint8_t)v[2])
+                          : led_ctrl_set((uint8_t)v[0], (uint8_t)v[1], (uint8_t)v[2]);
+        printf("LED R%ld G%ld B%ld %% (%s): %s\n", v[0], v[1], v[2], raw ? "PWM directo" : "con linealizacion si esta activa",
+               esp_err_to_name(r));
+        return r == ESP_OK ? 0 : 1;
+    }
+    printf("Uso: led <r> <g> <b> | led raw <r> <g> <b> | led off   (valores 0..100)\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* sensor                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Promedia n lecturas (descarta una). out = promedios; *sat = algun canal >= 65000. */
+static esp_err_t read_avg(int sensor, int avg, uint16_t out[STUDY_MAX_CH], bool *sat)
+{
+    uint32_t acc[STUDY_MAX_CH] = { 0 };
+    uint16_t raw[STUDY_MAX_CH];
+    uint8_t n = 0;
+    bool s = false;
+
+    esp_err_t r = sensor_hub_prepare(sensor);
+    if (r != ESP_OK) return r;
+    r = sensor_hub_read(sensor, raw, &n);                      /* descarta la primera */
+    if (r != ESP_OK) return r;
+    for (int k = 0; k < avg; k++) {
+        r = sensor_hub_read(sensor, raw, &n);
+        if (r != ESP_OK) return r;
+        for (int i = 0; i < n; i++) { acc[i] += raw[i]; if (raw[i] >= 65000) s = true; }
+    }
+    memset(out, 0, STUDY_MAX_CH * sizeof(uint16_t));
+    for (int i = 0; i < study_channels(sensor); i++) out[i] = (uint16_t)(acc[i] / (uint32_t)avg);
+    if (sat) *sat = s;
+    return ESP_OK;
+}
+
+static int cmd_sensor(int argc, char **argv)
+{
+    const char *sub = argc > 1 ? argv[1] : "info";
+    if (!strcmp(sub, "info")) {
+        for (int s = 0; s < SENS_COUNT; s++) {
+            sensor_info_t si;
+            sensor_hub_info(s, &si);
+            printf("%s: %s, %u canales, rol %u\n", si.type, si.ok ? "ok" : "SIN RESPUESTA", si.channels, si.role);
+        }
+        return 0;
+    }
+    if (!strcmp(sub, "read")) {
+        int s = parse_sensor(argc > 2 ? argv[2] : "7343");
+        long n = 1;
+        if (s < 0 || (argc > 3 && !parse_int(argv[3], 1, 100, &n))) { printf("Uso: sensor read <7343|7341> [promedios]\n"); return 1; }
+        if (busy_check()) return 1;
+        uint16_t v[STUDY_MAX_CH];
+        bool sat;
+        esp_err_t r = read_avg(s, (int)n, v, &sat);
+        if (r != ESP_OK) { printf("Error de lectura: %s\n", esp_err_to_name(r)); return 1; }
+        for (int i = 0; i < study_channels(s); i++) printf("%-5s %u\n", channel_name(s, i), v[i]);
+        if (sat) printf("AVISO: algun canal saturado.\n");
+        return 0;
+    }
+    printf("Uso: sensor [info | read <7343|7341> [promedios]]\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* calsens: calibracion de sensores con monocromador                  */
+/* ------------------------------------------------------------------ */
+
+static void print_point(const cal_point_t *p)
+{
+    printf("%u,%s,%u", p->nm, sname(p->sensor), p->flags);
+    for (int i = 0; i < study_channels(p->sensor); i++) printf(",%u", p->v[i]);
+    printf("%s\n", (p->flags & CALP_SAT) ? "  <-- SATURADO" : "");
+}
+
+static const char *cal_err(esp_err_t r)
+{
+    if (r == ESP_ERR_NOT_FOUND) return "no hay sesion (usar 'calsens start' o 'calsens resume')";
+    if (r == ESP_ERR_INVALID_STATE) return "hay un estudio en curso";
+    if (r == CAL_ERR_CFG_CHANGED) return "cambio la configuracion de sensores durante la sesion";
+    if (r == ESP_ERR_INVALID_ARG) return "argumento invalido o sensor fuera de la sesion";
+    if (r == ESP_ERR_NO_MEM) return "tabla llena";
+    return esp_err_to_name(r);
+}
+
+static int cmd_calsens(int argc, char **argv)
+{
+    const char *sub = argc > 1 ? argv[1] : "info";
+
+    if (!strcmp(sub, "start")) {
+        long a, b, st, mask = 3, avg = 4;
+        if (argc < 5 || !parse_int(argv[2], CAL_NM_MIN, CAL_NM_MAX, &a) || !parse_int(argv[3], CAL_NM_MIN, CAL_NM_MAX, &b)
+            || !parse_int(argv[4], 1, 500, &st) || b < a || (argc > 5 && !parse_int(argv[5], 1, 3, &mask))
+            || (argc > 6 && !parse_int(argv[6], 1, 32, &avg))) {
+            printf("Uso: calsens start <desde_nm> <hasta_nm> <paso_nm> [mascara 1=AS7343 2=AS7341 3=ambos] [promedios]\n");
+            return 1;
+        }
+        calsens_params_t p = { .start_nm = (uint16_t)a, .end_nm = (uint16_t)b, .step_nm = (uint16_t)st,
+                               .sensor_mask = (uint8_t)mask, .avg = (uint8_t)avg, .ts = 0, .count = 0 };
+        esp_err_t r = calsens_start(&p, false);
+        if (r == ESP_OK) printf("Sesion iniciada: %ld..%ld nm paso %ld, sensores %ld, %ld promedios.\nSiga con 'calsens sweep' o 'calsens cap <nm>'.\n", a, b, st, mask, avg);
+        else printf("Error: %s\n", cal_err(r));
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "resume")) {
+        calsens_params_t dummy = { 0 };
+        esp_err_t r = calsens_start(&dummy, true);
+        printf(r == ESP_OK ? "Sesion retomada desde flash.\n" : "Error: %s\n", cal_err(r));
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "end"))  { calsens_end(); printf("Sesion en RAM cerrada (lo guardado en flash no se toca).\n"); return 0; }
+    if (!strcmp(sub, "save")) {
+        esp_err_t r = calsens_save();
+        printf(r == ESP_OK ? "Tabla guardada en flash.\n" : "Error al guardar: %s\n", esp_err_to_name(r));
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "info")) {
+        cal_hdr_t h;
+        cal_src_t src = calsens_source();
+        if (src == CAL_SRC_NONE || calsens_get_header(&h) != ESP_OK) { printf("No hay tabla (ni en RAM ni en flash).\n"); return 0; }
+        printf("Origen: %s | %u..%u nm paso %u | sensores %u | %u promedios | %u puntos\n",
+               src == CAL_SRC_RAM ? "sesion en RAM" : "flash", h.start_nm, h.end_nm, h.step_nm, h.sensor_mask, h.avg, (unsigned)h.count);
+        return 0;
+    }
+    if (!strcmp(sub, "dump")) {
+        cal_hdr_t h;
+        if (calsens_get_header(&h) != ESP_OK) { printf("No hay tabla.\n"); return 1; }
+        int want = argc > 2 ? parse_sensor(argv[2]) : -1;
+        if (want == -2) { printf("Uso: calsens dump [7343|7341]\n"); return 1; }
+        printf("nm,sensor,flags,c0..c13 (nm=0 y flags&1: lectura oscura)\n");
+        for (uint32_t i = 0; i < h.count; i++) {
+            cal_point_t p;
+            if (calsens_get_point(i, &p) != ESP_OK) continue;
+            if (want >= 0 && p.sensor != want) continue;
+            print_point(&p);
+            if ((i & 31) == 31) vTaskDelay(1);
+        }
+        return 0;
+    }
+    if (!strcmp(sub, "dark")) {
+        int s = parse_sensor(argc > 2 ? argv[2] : "all");
+        if (s == -2) { printf("Uso: calsens dark [7343|7341|all]\n"); return 1; }
+        cal_hdr_t h;
+        if (calsens_get_header(&h) != ESP_OK) { printf("No hay sesion.\n"); return 1; }
+        for (int k = 0; k < SENS_COUNT; k++) {
+            if ((s >= 0 && k != s) || !((h.sensor_mask >> k) & 1u)) continue;
+            cal_point_t p;
+            esp_err_t r = calsens_capture(k, true, 0, &p);
+            if (r != ESP_OK) { printf("%s: %s\n", sname(k), cal_err(r)); return 1; }
+            print_point(&p);
+        }
+        return 0;
+    }
+    if (!strcmp(sub, "cap") || !strcmp(sub, "del")) {
+        bool del = sub[0] == 'd';
+        long nm;
+        int s = parse_sensor(argc > 3 ? argv[3] : "all");
+        if (argc < 3 || !parse_int(argv[2], CAL_NM_MIN, CAL_NM_MAX, &nm) || s == -2) {
+            printf("Uso: calsens %s <nm> [7343|7341|all]\n", sub);
+            return 1;
+        }
+        cal_hdr_t h;
+        if (calsens_get_header(&h) != ESP_OK) { printf("No hay sesion.\n"); return 1; }
+        for (int k = 0; k < SENS_COUNT; k++) {
+            if ((s >= 0 && k != s) || !((h.sensor_mask >> k) & 1u)) continue;
+            if (del) { printf("%s %ld nm: %s\n", sname(k), nm, esp_err_to_name(calsens_remove(k, false, (uint16_t)nm))); continue; }
+            cal_point_t p;
+            esp_err_t r = calsens_capture(k, false, (uint16_t)nm, &p);
+            if (r != ESP_OK) { printf("%s: %s\n", sname(k), cal_err(r)); return 1; }
+            print_point(&p);
+        }
+        return 0;
+    }
+    if (!strcmp(sub, "sweep")) {
+        int only = parse_sensor(argc > 2 ? argv[2] : "all");
+        cal_hdr_t h;
+        if (only == -2) { printf("Uso: calsens sweep [7343|7341|all]\n"); return 1; }
+        if (calsens_get_header(&h) != ESP_OK || !calsens_active()) { printf("No hay sesion activa (calsens start / resume).\n"); return 1; }
+        printf("Barrido %u..%u nm paso %u. Por cada paso: ENTER = capturar, s = saltear, q = terminar.\n", h.start_nm, h.end_nm, h.step_nm);
+        printf("(Si primero hace falta la lectura oscura: q, 'calsens dark', y 'calsens sweep' otra vez.)\n");
+        char line[16];
+        for (unsigned nm = h.start_nm; nm <= h.end_nm; nm += h.step_nm) {
+            for (int k = 0; k < SENS_COUNT; k++) {
+                if ((only >= 0 && k != only) || !((h.sensor_mask >> k) & 1u)) continue;
+                char prompt[80];
+                snprintf(prompt, sizeof(prompt), "[%u nm] luz sobre %s > ", nm, sname(k));
+                if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') { printf("Barrido terminado. 'calsens save' para guardar.\n"); return 0; }
+                if (line[0] == 's' || line[0] == 'S') continue;
+                cal_point_t p;
+                esp_err_t r = calsens_capture(k, false, (uint16_t)nm, &p);
+                if (r != ESP_OK) { printf("%s\n", cal_err(r)); return 1; }
+                print_point(&p);
+            }
+        }
+        printf("Barrido completo. 'calsens save' para guardar en flash.\n");
+        return 0;
+    }
+    printf("Uso: calsens start|resume|sweep|cap|dark|del|dump|info|save|end   (calsens sin argumentos: info)\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* ledcal: curva PWM -> respuesta optica de los LEDs                  */
+/* ------------------------------------------------------------------ */
+
+static int color_index(const char *s)
+{
+    if (!s || s[1]) return -1;
+    switch (tolower((unsigned char)s[0])) { case 'r': return 0; case 'g': return 1; case 'b': return 2; default: return -1; }
+}
+static const char CNAME[3] = { 'R', 'G', 'B' };
+
+static void ledcal_show_lut(void)
+{
+    uint8_t inv[3][LED_LUT_POINTS];
+    bool en;
+    if (!calib_led_get(inv, &en)) { printf("No hay linealizacion guardada.\n"); return; }
+    printf("Linealizacion %s. PWM %% para 0,10,...,100 %% de potencia optica:\n", en ? "ACTIVA" : "inactiva");
+    for (int c = 0; c < 3; c++) {
+        printf("%c:", CNAME[c]);
+        for (int k = 0; k < LED_LUT_POINTS; k++) printf(" %u", inv[c][k]);
+        printf("\n");
+    }
+}
+
+static int cmd_ledcal(int argc, char **argv)
+{
+    const char *sub = argc > 1 ? argv[1] : "lut";
+
+    if (!strcmp(sub, "lut")) {
+        if (argc > 2 && (!strcmp(argv[2], "on") || !strcmp(argv[2], "off"))) {
+            esp_err_t r = calib_led_enable(argv[2][1] == 'n');
+            printf(r == ESP_OK ? "Linealizacion %s.\n" : "Error: %s (no hay tabla guardada?)\n", r == ESP_OK ? argv[2] : esp_err_to_name(r));
+        }
+        ledcal_show_lut();
+        return 0;
+    }
+    if (!strcmp(sub, "lutset")) {
+        int c = color_index(argc > 2 ? argv[2] : NULL);
+        long v[LED_LUT_POINTS];
+        bool ok = c >= 0 && argc == 3 + LED_LUT_POINTS;
+        for (int k = 0; ok && k < LED_LUT_POINTS; k++) ok = parse_int(argv[3 + k], 0, 100, &v[k]);
+        if (!ok) { printf("Uso: ledcal lutset <r|g|b> <11 valores de PWM %% para 0,10,..,100 %% de potencia>\n"); return 1; }
+        uint8_t inv[3][LED_LUT_POINTS];
+        bool en;
+        if (!calib_led_get(inv, &en)) for (int i = 0; i < 3; i++) for (int k = 0; k < LED_LUT_POINTS; k++) inv[i][k] = (uint8_t)(k * 10);
+        for (int k = 0; k < LED_LUT_POINTS; k++) inv[c][k] = (uint8_t)v[k];
+        esp_err_t r = calib_led_set_lut(inv, true);
+        printf("%s\n", r == ESP_OK ? "Linealizacion guardada y activa." : esp_err_to_name(r));
+        ledcal_show_lut();
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "sweep")) {
+        /* ledcal sweep <r|g|b|all> [paso=10] [auto|manual] [sensor 7343|7341|none] [promedios=2] [asentamiento_ms=400] */
+        const char *cs = argc > 2 ? argv[2] : NULL;
+        int only = !cs ? -2 : !strcasecmp(cs, "all") ? -1 : color_index(cs);
+        long step = 10, avg = 2, settle = 400;
+        bool manual = false;
+        int sensor = SENS_AS7343;
+        bool none = false;
+        if (only == -2 || (argc > 3 && !parse_int(argv[3], 1, 50, &step))) goto usage;
+        if (argc > 4) { if (!strcmp(argv[4], "manual")) manual = true; else if (strcmp(argv[4], "auto")) goto usage; }
+        if (argc > 5) { if (!strcmp(argv[5], "none")) none = true; else if ((sensor = parse_sensor(argv[5])) < 0) goto usage; }
+        if (argc > 6 && !parse_int(argv[6], 1, 32, &avg)) goto usage;
+        if (argc > 7 && !parse_int(argv[7], 0, 5000, &settle)) goto usage;
+        if (busy_check()) return 1;
+        if (none && !manual) { printf("Con sensor 'none' el modo debe ser 'manual'.\n"); return 1; }
+
+        printf("Barrido de PWM (pasos de %ld %%), %s. PWM directo (sin linealizacion).\n", step, manual ? "manual: ENTER avanza, q corta" : "automatico");
+        if (!none) print_header(sensor, "color,pwm_pct,flags"); else printf("color,pwm_pct\n");
+
+        char line[16];
+        bool quit = false;
+        for (int c = 0; c < 3 && !quit; c++) {
+            if (only >= 0 && c != only) continue;
+            for (int pwm = 0; pwm <= 100 && !quit; pwm += (int)step) {
+                uint8_t v[3] = { 0, 0, 0 };
+                v[c] = (uint8_t)pwm;
+                led_ctrl_set_raw(v[0], v[1], v[2]);
+                if (manual) {
+                    char prompt[80];
+                    snprintf(prompt, sizeof(prompt), "[%c %d%%] leer el espectrometro y presionar ENTER > ", CNAME[c], pwm);
+                    if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') { quit = true; break; }
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(settle));
+                }
+                if (none) { printf("%c,%d\n", CNAME[c], pwm); continue; }
+                if (!manual) { /* ya se espero */ } else vTaskDelay(pdMS_TO_TICKS(settle));
+                uint16_t val[STUDY_MAX_CH];
+                bool sat = false;
+                esp_err_t r = read_avg(sensor, (int)avg, val, &sat);
+                if (r != ESP_OK) { printf("Error de lectura: %s\n", esp_err_to_name(r)); quit = true; break; }
+                printf("%c,%d,%u", CNAME[c], pwm, sat ? CALP_SAT : 0);
+                for (int i = 0; i < study_channels(sensor); i++) printf(",%u", val[i]);
+                printf("\n");
+            }
+            led_ctrl_off();
+        }
+        led_ctrl_off();
+        printf("%s\n", quit ? "Barrido interrumpido (LED apagado)." : "Barrido completo (LED apagado).");
+        return 0;
+    }
+usage:
+    printf("Uso:\n"
+           "  ledcal sweep <r|g|b|all> [paso%%=10] [auto|manual] [7343|7341|none] [promedios=2] [asent_ms=400]\n"
+           "      auto: avanza solo y lee los sensores propios; manual: espera ENTER en cada paso\n"
+           "      (para anotar el espectrometro de referencia); 'none' = no leer los sensores propios.\n"
+           "  ledcal lut [on|off]       muestra/activa/desactiva la linealizacion guardada\n"
+           "  ledcal lutset <r|g|b> <11 valores>  guarda la fila de la LUT de un color\n");
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+
+static void reg(const char *name, const char *help, esp_console_cmd_func_t fn)
+{
+    esp_console_cmd_t c = { .command = name, .help = help, .hint = NULL, .func = fn };
+    esp_err_t r = esp_console_cmd_register(&c);
+    if (r != ESP_OK) ESP_LOGE(TAG, "No se pudo registrar '%s': %s", name, esp_err_to_name(r));
+}
+
+esp_err_t console_cli_start(void)
+{
+    esp_console_repl_t *repl = NULL;
+    esp_console_repl_config_t rc = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    rc.prompt = "espectro> ";
+    rc.max_cmdline_length = 160;
+    rc.task_stack_size = 8192;
+
+    esp_err_t r;
+#if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+    esp_console_dev_uart_config_t hw = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+    r = esp_console_new_repl_uart(&hw, &rc, &repl);
+#elif CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+    esp_console_dev_usb_serial_jtag_config_t hw = ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+    r = esp_console_new_repl_usb_serial_jtag(&hw, &rc, &repl);
+#else
+    ESP_LOGW(TAG, "Consola serie no disponible con esta configuracion de consola");
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+    if (r != ESP_OK) { ESP_LOGE(TAG, "REPL: %s", esp_err_to_name(r)); return r; }
+
+    esp_console_register_help_command();
+    reg("status", "Estado general: Wi-Fi, sensores, LED, calibracion", cmd_status);
+    reg("wifi",   "Wi-Fi: status|list|scan|add <ssid> [clave]|del <ssid>|connect <ssid>|ap", cmd_wifi);
+    reg("led",    "LED: led <r> <g> <b> | led raw <r> <g> <b> | led off", cmd_led);
+    reg("sensor", "Sensores: sensor info | sensor read <7343|7341> [promedios]", cmd_sensor);
+    reg("calsens","Calibracion de sensores con monocromador: start|resume|sweep|cap|dark|del|dump|info|save|end", cmd_calsens);
+    reg("ledcal", "Curva de los LEDs: sweep <r|g|b|all> ... | lut [on|off] | lutset", cmd_ledcal);
+    reg("reboot", "Reinicia el equipo", cmd_reboot);
+
+    printf("\nConsola lista. Escriba 'help' para ver los comandos.\n");
+    return esp_console_start_repl(repl);
+}

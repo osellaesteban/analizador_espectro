@@ -57,4 +57,12 @@ void wifi_manager_set_ip_callback(wifi_ip_cb_t cb);
 
 bool wifi_manager_is_connected(void);
 
+/*
+ * Desconecta de la red, levanta el AP propio y se queda esperando un cliente (asincrono).
+ * Mientras el AP este "forzado" no hay reintentos ni apagado automatico; se sale con
+ * wifi_manager_connect() (desde la app web o la consola) o reiniciando.
+ */
+esp_err_t wifi_manager_force_ap(void);
+bool      wifi_manager_ap_forced(void);
+
 #endif /* WIFI_MANAGER_H */

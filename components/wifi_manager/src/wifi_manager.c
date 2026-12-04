@@ -22,7 +22,7 @@ static const char *TAG = "WIFI_MGR";
 #define BIT_GOT_IP  BIT0
 #define BIT_FAIL    BIT1
 
-typedef enum { CMD_BOOT, CMD_CONNECT, CMD_AP_OFF, CMD_LOST } cmd_type_t;
+typedef enum { CMD_BOOT, CMD_CONNECT, CMD_AP_OFF, CMD_LOST, CMD_FORCE_AP } cmd_type_t;
 typedef struct { cmd_type_t type; char ssid[SSID_LEN]; } cmd_t;
 
 static EventGroupHandle_t s_bits;
@@ -40,6 +40,8 @@ static bool      s_ap_active;
 static char      s_ssid[SSID_LEN];
 static char      s_ip[16];
 static TickType_t s_ap_off_at;           /* 0 = sin programar */
+static volatile bool s_force_req;        /* pedido de AP forzado: cortar los intentos en curso */
+static bool      s_force_ap;             /* AP forzado (boton): sin reintentos ni apagado automatico */
 static volatile bool s_quiet;            /* desconexion provocada por nosotros: no es una perdida */
 
 /* ------------------------------------------------------------------ */
@@ -179,6 +181,7 @@ static bool try_saved(void)
     int n = app_settings_nets_get(nets);
     for (int pass = 0; pass < 2; pass++) {              /* pass 0: ultima; pass 1: el resto */
         for (int i = 0; i < n; i++) {
+            if (s_force_req) return false;
             if ((pass == 0) != nets[i].last) continue;
             if (connect_one(&nets[i])) return true;
         }
@@ -188,6 +191,7 @@ static bool try_saved(void)
 
 static void after_connected(void)
 {
+    s_force_ap = false;
     xSemaphoreTake(s_mu, portMAX_DELAY);
     bool ap = s_ap_active;
     xSemaphoreGive(s_mu);
@@ -201,8 +205,25 @@ static void after_connected(void)
     }
 }
 
+/* Corta la STA y deja solo el AP propio, esperando un cliente. */
+static void do_force_ap(void)
+{
+    ESP_LOGW(TAG, "AP forzado: se corta la red Wi-Fi y se espera un cliente");
+    s_quiet = true;
+    esp_wifi_disconnect();
+    vTaskDelay(pdMS_TO_TICKS(300));
+    s_quiet = false;
+    xSemaphoreTake(s_mu, portMAX_DELAY);
+    s_sta_connected = false; s_connecting = false; s_ip[0] = '\0';
+    xSemaphoreGive(s_mu);
+    s_force_ap = true;
+    s_force_req = false;
+    ensure_ap();
+}
+
 static void do_boot(void)
 {
+    if (s_force_ap) return;
     if (try_saved()) after_connected();
     else ensure_ap();
 }
@@ -224,6 +245,7 @@ static void manager_task(void *arg)
                 do_boot();
                 break;
             case CMD_CONNECT: {
+                s_force_ap = false;
                 saved_net_t nets[NET_MAX];
                 int n = app_settings_nets_get(nets);
                 bool done = false;
@@ -239,6 +261,9 @@ static void manager_task(void *arg)
             case CMD_AP_OFF:
                 ap_off();
                 break;
+            case CMD_FORCE_AP:
+                do_force_ap();
+                break;
             }
             last_retry = xTaskGetTickCount();
             continue;
@@ -250,6 +275,7 @@ static void manager_task(void *arg)
         bool conn = s_sta_connected, ap = s_ap_active;
         xSemaphoreGive(s_mu);
 
+        if (s_force_ap) continue;                       /* AP forzado: no apagar ni reintentar */
         if (conn && ap && s_ap_off_at && (int32_t)(now - s_ap_off_at) >= 0) {
             ap_off();
         } else if (!conn && ap && (now - last_retry) >= pdMS_TO_TICKS(AP_RETRY_PERIOD_MS)) {
@@ -406,6 +432,18 @@ esp_err_t wifi_manager_update_config(const app_cfg_t *cfg)
     if (ap && ap_changed) apply_ap_config();
     return ESP_OK;
 }
+
+esp_err_t wifi_manager_force_ap(void)
+{
+    if (!s_inited) return ESP_ERR_INVALID_STATE;
+    s_force_req = true;
+    xEventGroupSetBits(s_bits, BIT_FAIL);                /* corta un intento de conexion en curso */
+    cmd_t c = { .type = CMD_FORCE_AP };
+    if (xQueueSend(s_queue, &c, 0) != pdTRUE) { s_force_req = false; return ESP_FAIL; }
+    return ESP_OK;
+}
+
+bool wifi_manager_ap_forced(void) { return s_force_ap; }
 
 void wifi_manager_set_ip_callback(wifi_ip_cb_t cb) { s_ip_cb = cb; }
 

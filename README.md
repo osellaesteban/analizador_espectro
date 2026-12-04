@@ -81,7 +81,28 @@ Aplicación de una sola página en HTML/JS puro, sin dependencias, embebida en e
 2. Si ninguna conecta, levanta su propia red **`ESPECTRO-XXXX`** (WPA2, clave por defecto `espectro123`, configurable) en `192.168.4.1`, donde se pueden escanear y guardar redes.
 3. En modo estación se anuncia como `http://espectro.local` (mDNS) además de su IP.
 
+4. **Botón BOOT** (GPIO9): mantenido 3 s corta la red, levanta el AP propio y queda esperando un cliente (sin reintentos ni apagado automático). Se sale conectando una red desde la app, con `wifi connect` en la consola o reiniciando.
+5. **Aviso de IP:** conectado a una red y sin peticiones HTTP hace más de 30 s, el equipo imprime por serie `ANUNCIO ... abrir http://<ip>` y manda un broadcast UDP (puerto 48500). `python tools/buscar_espectro.py` en la PC lo muestra aunque mDNS (`.local`) no pase entre subredes.
+
 Uso típico en campo: conectar el celular al AP del equipo, cargar la red del hotspot del celular, activar el hotspot y abrir la IP que se le asignó al equipo. El ESP32-C6 solo usa **2,4 GHz** (en iPhone, activar «Maximizar compatibilidad»).
+
+## Consola serie
+
+Con el equipo conectado por USB, abrir el monitor (en VS Code: *ESP-IDF: Monitor Device*) y escribir `help`. Comandos principales:
+
+| Comando | Qué hace |
+|---|---|
+| `status` | Wi-Fi, sensores, LED, calibración |
+| `wifi list\|scan\|add <ssid> [clave]\|del <ssid>\|connect <ssid>\|ap` | Redes y modo AP |
+| `led <r> <g> <b>` / `led raw <r> <g> <b>` / `led off` | LED (con o sin linealización) |
+| `sensor read <7343\|7341> [n]` | Lectura promediada de un sensor |
+| `calsens start <desde> <hasta> <paso> [mascara] [prom]` | Inicia sesión del monocromador |
+| `calsens sweep [sensor]` | Barrido guiado: pide la longitud de onda, ENTER captura |
+| `calsens cap/dark/del/dump/info/save/end` | Captura puntual, oscuro, borrar, volcar CSV, guardar en flash |
+| `ledcal sweep <r\|g\|b\|all> [paso] [auto\|manual] [sensor\|none]` | Barrido de PWM; `manual` espera ENTER para anotar el espectrómetro de referencia |
+| `ledcal lut [on\|off]`, `ledcal lutset <r\|g\|b> <11 valores>` | Linealización de los LEDs |
+
+La consola usa el puerto configurado en `menuconfig` (*Component config → ESP System Settings → Channel for console output*): UART (conector UART de la placa) o USB-Serial-JTAG (conector USB).
 
 ## Compilar y cargar
 
@@ -120,13 +141,16 @@ components/
   calibration/        Sesión del monocromador, almacenamiento en la partición calib, LUT de LEDs
   study_engine/       Máquina de estados: calibración de fondo, medición, cancelación
   app_settings/       Configuración, redes Wi-Fi y estudios en NVS
-  wifi_manager/       Estación + redes guardadas + AP de respaldo
+  wifi_manager/       Estación + redes guardadas + AP de respaldo (AP forzado por botón)
+  ip_announce/        Aviso de IP (serie + broadcast UDP) cuando nadie usa la app
+  console_cli/        Consola serie: calibración de sensores y curva de LEDs
   web_server/         API REST y archivos estáticos embebidos (www/)
   json_lite/          Parser y escritor JSON mínimo, sin dependencias
   common/             Tipos compartidos
 partitions.csv        Tabla de particiones (agrega «calib»)
 docs/ARQUITECTURA.md  Arquitectura, flujo de medición, calibración y contrato completo de la API
 tools/mock_server.js  Servidor simulado de la API
+tools/buscar_espectro.py  Escucha el aviso de IP del equipo (UDP 48500)
 ```
 
 ## API

@@ -12,6 +12,9 @@
 #include "keys.h"
 #include "app_settings.h"
 #include "calib_led.h"
+#include "console_cli.h"
+#include "driver/gpio.h"
+#include "ip_announce.h"
 #include "i2c_master_mgr.h"
 #include "led_ctrl.h"
 #include "sensor_hub.h"
@@ -91,12 +94,41 @@ static void status_log_task(void *arg)
         if (wi.connected)       snprintf(sta, sizeof(sta), "conectado a \"%s\" IP %s RSSI %d dBm", wi.ssid, wi.ip, wi.rssi);
         else if (wi.connecting) snprintf(sta, sizeof(sta), "conectando...");
         else                    snprintf(sta, sizeof(sta), "sin conexion");
-        if (wi.ap_active)       snprintf(ap, sizeof(ap), " | AP \"%s\" %s, %u cliente(s)", wi.ap_ssid, wi.ap_ip, (unsigned)wi.ap_clients);
+        if (wi.ap_active)       snprintf(ap, sizeof(ap), " | AP \"%s\" %s, %u cliente(s)%s", wi.ap_ssid, wi.ap_ip, (unsigned)wi.ap_clients, wifi_manager_ap_forced() ? " [forzado]" : "");
         else                    ap[0] = '\0';
 
         ESP_LOGI("ESTADO", "Wi-Fi: %s%s | estudio: %s | activo %llu s | heap %u B",
                  sta, ap, ST[st.state <= STUDY_ST_ERROR ? st.state : 0],
                  (unsigned long long)(esp_timer_get_time() / 1000000), (unsigned)esp_get_free_heap_size());
+    }
+}
+
+/* Boton BOOT mantenido BOOT_BTN_HOLD_MS: corta la red, abre el AP propio y espera un cliente. */
+static void button_task(void *arg)
+{
+    (void)arg;
+    gpio_config_t io = {
+        .pin_bit_mask = 1ULL << BOOT_BTN_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+    };
+    gpio_config(&io);
+
+    int held_ms = 0;
+    bool fired = false;
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+        if (gpio_get_level(BOOT_BTN_GPIO) == 0) {            /* activo en bajo */
+            held_ms += 50;
+            if (!fired && held_ms >= BOOT_BTN_HOLD_MS) {
+                fired = true;
+                ESP_LOGW(TAG, "BOOT mantenido %d ms: abriendo hotspot", BOOT_BTN_HOLD_MS);
+                wifi_manager_force_ap();
+            }
+        } else {
+            held_ms = 0;
+            fired = false;
+        }
     }
 }
 
@@ -130,6 +162,10 @@ static void boot_task(void *arg)
     wifi_manager_set_ip_callback(on_got_ip);
     check("web_server_start", web_server_start());
     check("wifi_manager_start", wifi_manager_start());      /* redes guardadas -> AP de respaldo */
+
+    xTaskCreate(button_task, "boot_btn", 2560, NULL, 2, NULL);
+    check("ip_announce_start", ip_announce_start());
+    check("console_cli_start", console_cli_start());
 
     if (STATUS_LOG_PERIOD_S > 0) xTaskCreate(status_log_task, "status_log", 3072, NULL, 1, NULL);
 

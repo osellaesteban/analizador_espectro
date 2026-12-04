@@ -16,4 +16,8 @@
 /* Periodo del informe de estado por el puerto serie (segundos). 0 = desactivado. */
 #define STATUS_LOG_PERIOD_S   10
 
+/* Boton BOOT (GPIO9 en la DevKitC-1): mantenerlo apretado corta la red y abre el AP propio. */
+#define BOOT_BTN_GPIO         9
+#define BOOT_BTN_HOLD_MS      3000
+
 #endif // APP_CONFIG_H
