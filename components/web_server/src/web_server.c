@@ -947,6 +947,59 @@ static esp_err_t h_cal_sensor_get(httpd_req_t *req)
     return ret;
 }
 
+/* Descarga de archivos de calibracion: /api/cal/export?what=as7343|as7341 (CSV) | led (JSON del documento de LEDs). */
+static esp_err_t h_cal_export(httpd_req_t *req)
+{
+    char q[48], w[16];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) != ESP_OK || httpd_query_key_value(q, "what", w, sizeof(w)) != ESP_OK)
+        return send_err(req, S400, "bad_request", "Falta what=as7343|as7341|led");
+
+    if (strcmp(w, "led") == 0) {
+        size_t len = 0;
+        esp_err_t r = calib_store_size(CAL_REG_LED_DOC, &len);
+        if (r != ESP_OK) return cal_fail(req, r);
+        char *b = malloc(len + 1);
+        if (!b) return err_nomem(req);
+        r = calib_store_read(CAL_REG_LED_DOC, b, len, &len);
+        if (r != ESP_OK) { free(b); return cal_fail(req, r); }
+        httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"calibracion_leds_rgb.json\"");
+        esp_err_t ret = send_json(req, S200, b, len);
+        free(b);
+        return ret;
+    }
+
+    int sensor = strcmp(w, "as7343") == 0 ? SENS_AS7343 : strcmp(w, "as7341") == 0 ? SENS_AS7341 : -1;
+    if (sensor < 0) return send_err(req, S400, "bad_request", "what invalido");
+    cal_hdr_t h;
+    if (calsens_source() == CAL_SRC_NONE || calsens_get_header(&h) != ESP_OK) return cal_fail(req, ESP_ERR_NOT_FOUND);
+
+    char *buf = malloc(400);
+    if (!buf) return err_nomem(req);
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition", sensor == SENS_AS7343
+        ? "attachment; filename=\"calibracion_sensor_as7343.csv\"" : "attachment; filename=\"calibracion_sensor_as7341.csv\"");
+
+    static const char *const H43 = "F1,F2,FZ,F3,F4,F5,FY,FXL,F6,F7,F8,NIR,CLR1,CLR2";
+    static const char *const H41 = "F1,F2,F3,F4,F5,F6,F7,F8,CLR,NIR";
+    int n = snprintf(buf, 400, "# sensor=%s gain=%u atime=%u astep=%u promedios=%u paso_nm=%u\nnm,flags,%s\n",
+                     sensor == SENS_AS7343 ? "AS7343" : "AS7341", h.cfg[sensor].gain, h.cfg[sensor].atime,
+                     h.cfg[sensor].astep, h.avg, h.step_nm, sensor == SENS_AS7343 ? H43 : H41);
+    esp_err_t ret = httpd_resp_send_chunk(req, buf, n);
+    for (uint32_t i = 0; i < h.count && ret == ESP_OK; i++) {
+        cal_point_t pt;
+        if (calsens_get_point(i, &pt) != ESP_OK) break;
+        if (pt.sensor != sensor) continue;
+        n = snprintf(buf, 400, "%u,%u", pt.nm, pt.flags);
+        for (int c = 0; c < study_channels(sensor); c++) n += snprintf(buf + n, 400 - n, ",%u", pt.v[c]);
+        buf[n++] = '\n';
+        ret = httpd_resp_send_chunk(req, buf, n);
+    }
+    if (ret == ESP_OK) ret = httpd_resp_send_chunk(req, NULL, 0);
+    free(buf);
+    return ret;
+}
+
 static bool doc_kind(httpd_req_t *req, cal_region_t *r)
 {
     char q[48], v[16];
@@ -1126,6 +1179,7 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/api/cal/doc",            .method = HTTP_POST, .handler = h_cal_doc_post },
     { .uri = "/api/cal/led/lut",        .method = HTTP_GET,  .handler = h_cal_lut_get },
     { .uri = "/api/cal/led/lut",        .method = HTTP_POST, .handler = h_cal_lut_post },
+    { .uri = "/api/cal/export",         .method = HTTP_GET,  .handler = h_cal_export },
     { .uri = "/api/cal/clear",          .method = HTTP_POST, .handler = h_cal_clear },
 };
 

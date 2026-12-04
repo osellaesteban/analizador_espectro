@@ -9,8 +9,12 @@
  * Usa la consola configurada en menuconfig (UART0 o USB-Serial-JTAG). Escribir "help".
  */
 
+#include <stdint.h>
 #include "esp_err.h"
 
 esp_err_t console_cli_start(void);
+
+/* Segundos desde el ultimo comando tipeado por el puerto serie (INT32_MAX si nunca hubo uno). */
+int32_t console_cli_idle_seconds(void);
 
 #endif

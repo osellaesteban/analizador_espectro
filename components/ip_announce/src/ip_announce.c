@@ -8,6 +8,7 @@
 #include "lwip/sockets.h"
 
 #include "app_settings.h"
+#include "console_cli.h"
 #include "web_server.h"
 #include "wifi_manager.h"
 
@@ -25,7 +26,7 @@ static void announce_task(void *arg)
 
         wifi_info_t wi;
         wifi_manager_get_info(&wi);
-        bool idle = web_server_idle_seconds() >= IP_ANNOUNCE_IDLE_S;
+        bool idle = web_server_idle_seconds() >= IP_ANNOUNCE_IDLE_S && console_cli_idle_seconds() >= IP_ANNOUNCE_IDLE_S;
         if (!wi.connected || !idle) {
             ticks = 0;
             if (sock >= 0) { close(sock); sock = -1; }

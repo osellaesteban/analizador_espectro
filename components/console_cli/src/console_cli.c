@@ -7,6 +7,7 @@
 #include "esp_console.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -20,6 +21,15 @@
 #include "wifi_manager.h"
 
 static const char *TAG = "CLI";
+static volatile int64_t s_last_act_us = -1;
+
+static void touch(void) { s_last_act_us = esp_timer_get_time(); }
+
+int32_t console_cli_idle_seconds(void)
+{
+    int64_t t = s_last_act_us;
+    return t < 0 ? INT32_MAX : (int32_t)((esp_timer_get_time() - t) / 1000000);
+}
 
 static const char *const CH7343[14] = { "F1","F2","FZ","F3","F4","F5","FY","FXL","F6","F7","F8","NIR","CLR1","CLR2" };
 static const char *const CH7341[10] = { "F1","F2","F3","F4","F5","F6","F7","F8","CLR","NIR" };
@@ -61,6 +71,7 @@ static bool ask(const char *prompt, char *buf, size_t n)
 {
     printf("%s", prompt);
     fflush(stdout);
+    touch();
     if (!fgets(buf, (int)n, stdin)) return false;
     size_t l = strlen(buf);
     while (l && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
@@ -89,6 +100,7 @@ static bool busy_check(void)
 
 static int cmd_status(int argc, char **argv)
 {
+    touch();
     (void)argc; (void)argv;
     wifi_info_t wi;
     wifi_manager_get_info(&wi);
@@ -117,6 +129,7 @@ static int cmd_status(int argc, char **argv)
 
 static int cmd_reboot(int argc, char **argv)
 {
+    touch();
     (void)argc; (void)argv;
     printf("Reiniciando...\n");
     fflush(stdout);
@@ -131,6 +144,7 @@ static int cmd_reboot(int argc, char **argv)
 
 static int cmd_wifi(int argc, char **argv)
 {
+    touch();
     const char *sub = argc > 1 ? argv[1] : "status";
 
     if (!strcmp(sub, "status")) return cmd_status(0, NULL);
@@ -183,6 +197,7 @@ static int cmd_wifi(int argc, char **argv)
 
 static int cmd_led(int argc, char **argv)
 {
+    touch();
     if (argc >= 2 && !strcmp(argv[1], "off")) { led_ctrl_off(); printf("LED apagado.\n"); return 0; }
 
     int base = 1;
@@ -230,6 +245,7 @@ static esp_err_t read_avg(int sensor, int avg, uint16_t out[STUDY_MAX_CH], bool 
 
 static int cmd_sensor(int argc, char **argv)
 {
+    touch();
     const char *sub = argc > 1 ? argv[1] : "info";
     if (!strcmp(sub, "info")) {
         for (int s = 0; s < SENS_COUNT; s++) {
@@ -279,6 +295,7 @@ static const char *cal_err(esp_err_t r)
 
 static int cmd_calsens(int argc, char **argv)
 {
+    touch();
     const char *sub = argc > 1 ? argv[1] : "info";
 
     if (!strcmp(sub, "start")) {
@@ -419,6 +436,7 @@ static void ledcal_show_lut(void)
 
 static int cmd_ledcal(int argc, char **argv)
 {
+    touch();
     const char *sub = argc > 1 ? argv[1] : "lut";
 
     if (!strcmp(sub, "lut")) {
