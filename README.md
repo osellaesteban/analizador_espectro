@@ -96,6 +96,7 @@ Con el equipo conectado por USB, abrir el monitor (en VS Code: *ESP-IDF: Monitor
 | `wifi list\|scan\|add <ssid> [clave]\|del <ssid>\|connect <ssid>\|ap` | Redes y modo AP |
 | `led <r> <g> <b>` / `led raw <r> <g> <b>` / `led off` | LED (con o sin linealización) |
 | `sensor read <7343\|7341> [n]` | Lectura promediada de un sensor |
+| `lecturas [7343\|7341\|all] [pct] [prom]` | Conteos crudos de cada canal con LED apagado, R, G y B (sin calibración ni normalización) |
 | `calsens start <desde> <hasta> <paso> [mascara] [prom]` | Inicia sesión del monocromador |
 | `calsens sweep [7343\|7341\|all] [noprobe] [desde_nm]` | Barrido guiado con contador. Slider AS7343 - sonda - AS7341 en serpiente; ENTER captura, `b` vuelve, `s` saltea, `q` termina. Guarda en flash cada 25 puntos y al terminar |
 | `calsens cap/dark/del/dump/info/save/end` | Captura puntual, oscuro, borrar, volcar CSV, guardar en flash |

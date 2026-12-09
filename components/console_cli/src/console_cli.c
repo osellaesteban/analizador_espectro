@@ -273,6 +273,56 @@ static int cmd_sensor(int argc, char **argv)
 }
 
 /* ------------------------------------------------------------------ */
+/* lecturas: conteos crudos con LED apagado, R, G y B                  */
+/* ------------------------------------------------------------------ */
+
+static int cmd_lecturas(int argc, char **argv)
+{
+    touch();
+    /* lecturas [7343|7341|all] [pct=100] [promedios=4] [asentamiento_ms=500] */
+    int only = argc > 1 ? parse_sensor(argv[1]) : -1;
+    long pct = 100, avg = 4, settle = 500;
+    if (only == -2 || (argc > 2 && !parse_int(argv[2], 1, 100, &pct)) || (argc > 3 && !parse_int(argv[3], 1, 32, &avg))
+        || (argc > 4 && !parse_int(argv[4], 0, 5000, &settle))) {
+        printf("Uso: lecturas [7343|7341|all] [pct_led=100] [promedios=4] [asent_ms=500]\n");
+        return 1;
+    }
+    if (busy_check()) return 1;
+    app_cfg_t cfg;
+    app_settings_get(&cfg);
+
+    static const char *const EST[4] = { "negro", "R", "G", "B" };
+    static uint16_t val[4][STUDY_MAX_CH];
+    static bool sat[4];
+    static bool okv[4];
+
+    for (int s = 0; s < SENS_COUNT; s++) {
+        if (only >= 0 && s != only) continue;
+        printf("\n# %s: CONTEOS CRUDOS promediados (%ld lecturas), sin calibracion ni normalizacion.\n", sname(s), avg);
+        printf("# gain=%u atime=%u astep=%u | LED al %ld %% de PWM directo (sin linealizacion)%s\n",
+               cfg.sensor[s].gain, cfg.sensor[s].atime, cfg.sensor[s].astep, pct,
+               pct > cfg.led.max_pct ? " | AVISO: supera el tope led.max_pct, el PWM real es menor" : "");
+        for (int e = 0; e < 4; e++) {
+            uint8_t v[3] = { 0, 0, 0 };
+            if (e > 0) v[e - 1] = (uint8_t)pct;
+            led_ctrl_set_raw(v[0], v[1], v[2]);
+            vTaskDelay(pdMS_TO_TICKS(settle));
+            okv[e] = read_avg(s, (int)avg, val[e], &sat[e]) == ESP_OK;
+        }
+        led_ctrl_off();
+        print_header(s, "estado,saturado");
+        for (int e = 0; e < 4; e++) {
+            if (!okv[e]) { printf("%s,ERROR_DE_LECTURA\n", EST[e]); continue; }
+            printf("%s,%u", EST[e], sat[e] ? 1u : 0u);
+            for (int i = 0; i < study_channels(s); i++) printf(",%u", val[e][i]);
+            printf("\n");
+        }
+    }
+    printf("\n(Si hay dos sensores y un solo slider: correr 'lecturas 7343' y despues 'lecturas 7341' con el slider en cada posicion.)\n");
+    return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* calsens: calibracion de sensores con monocromador                  */
 /* ------------------------------------------------------------------ */
 
@@ -604,6 +654,7 @@ esp_err_t console_cli_start(void)
     reg("wifi",   "Wi-Fi: status|list|scan|add <ssid> [clave]|del <ssid>|connect <ssid>|ap", cmd_wifi);
     reg("led",    "LED: led <r> <g> <b> | led raw <r> <g> <b> | led off", cmd_led);
     reg("sensor", "Sensores: sensor info | sensor read <7343|7341> [promedios]", cmd_sensor);
+    reg("lecturas", "Conteos crudos (negro, R, G, B) de los sensores: lecturas [7343|7341|all] [pct] [prom] [asent_ms]", cmd_lecturas);
     reg("calsens","Calibracion de sensores con monocromador: start|resume|sweep|cap|dark|del|dump|info|save|end", cmd_calsens);
     reg("ledcal", "Curva de los LEDs: sweep <r|g|b|all> ... | lut [on|off] | lutset", cmd_ledcal);
     reg("reboot", "Reinicia el equipo", cmd_reboot);
