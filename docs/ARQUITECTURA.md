@@ -265,3 +265,10 @@ Notas de integración: el nombre del host mDNS se aplica al obtener IP (un cambi
 - **AP forzado** (`wifi_manager_force_ap`): BOOT (GPIO9) mantenido `BOOT_BTN_HOLD_MS` (3 s, `main/inc/app_config.h`). Corta el intento de conexión en curso, desconecta la STA y levanta el AP. Con el AP forzado se desactivan el reintento periódico y el apagado automático; `wifi_manager_connect()` (app o consola) lo libera.
 - **Aviso de IP** (`ip_announce`): cada `IP_BEACON_PERIOD_S` (5 s), si hay STA con IP y `web_server_idle_seconds() >= IP_ANNOUNCE_IDLE_S` (30 s), broadcast UDP `ESPECTRO;ip=..;host=..;ssid=..;url=..` al puerto 48500 y línea `ANUNCIO` por serie cada 15 s. La actividad HTTP se mide estampando el tiempo en el `uri_match_fn` del servidor.
 - **Consola** (`console_cli`): `esp_console` REPL sobre la consola de menuconfig. Los barridos (`calsens sweep`, `ledcal sweep`) corren en la tarea del REPL, leen líneas con `fgets(stdin)` y usan las mismas rutinas que la API web (`calsens_*`, `calib_led_*`, `sensor_hub_*`), de modo que la tabla guardada es la misma.
+
+## 11. Casos de uso de medición cruda (consola)
+
+- `meas led`: `meas_log` guarda hasta 700 filas `{sensor, color, pwm[3], flags, v[14]}` de la última corrida más una cabecera (`meas_meta_t`) con ganancia/ATIME/ASTEP/promedios de cada sensor. El CSV repite esas condiciones en cada fila. Se exporta por `meas dump` o `GET /api/meas/csv`. Los conteos son los del sensor sin normalizar.
+- La secuencia de iluminación (`plan_build`) es única para `meas led`, `meas probe` y `meas plan`, de modo que la medición con la sonda coincide paso a paso.
+- `calsens sweep` recorre por defecto un sensor por vez (sin LED); `GET /api/cal/export?what=as7343|as7341` baja un CSV por sensor con las condiciones en la cabecera.
+- `sensor cfg` aplica `sensor.<id>.gain|atime|astep` con `app_settings_apply_json` y `sensor_hub_apply`.

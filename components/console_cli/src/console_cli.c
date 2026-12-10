@@ -16,7 +16,9 @@
 #include "calib_led.h"
 #include "calib_sensor.h"
 #include "calib_store.h"
+#include "json_lite.h"
 #include "led_ctrl.h"
+#include "meas_log.h"
 #include "sensor_hub.h"
 #include "study_engine.h"
 #include "wifi_manager.h"
@@ -32,6 +34,7 @@ int32_t console_cli_idle_seconds(void)
     return t < 0 ? INT32_MAX : (int32_t)((esp_timer_get_time() - t) / 1000000);
 }
 
+static const char CNAME[3] = { 'R', 'G', 'B' };
 static const char *const CH7343[14] = { "F1","F2","FZ","F3","F4","F5","FY","FXL","F6","F7","F8","NIR","CLR1","CLR2" };
 static const char *const CH7341[10] = { "F1","F2","F3","F4","F5","F6","F7","F8","CLR","NIR" };
 
@@ -273,7 +276,50 @@ static int cmd_sensor(int argc, char **argv)
         if (sat) printf("AVISO: algun canal saturado.\n");
         return 0;
     }
-    printf("Uso: sensor [info | read <7343|7341> [promedios]]\n");
+    if (!strcmp(sub, "cfg")) {
+        /* sensor cfg [7343|7341|all] [gain=N] [atime=N] [astep=N] */
+        int which = argc > 2 ? parse_sensor(argv[2]) : -1;
+        if (which == -2) goto usage;
+        char json[160];
+        int n = snprintf(json, sizeof(json), "{");
+        int nset = 0;
+        for (int i = 3; i < argc; i++) {
+            const char *eq = strchr(argv[i], '=');
+            long v;
+            if (!eq || which < 0 || !parse_int(eq + 1, 0, 65534, &v)) goto usage;
+            size_t kl = (size_t)(eq - argv[i]);
+            if (!((kl == 4 && !strncmp(argv[i], "gain", 4)) || (kl == 5 && !strncmp(argv[i], "atime", 5)) || (kl == 5 && !strncmp(argv[i], "astep", 5)))) goto usage;
+            n += snprintf(json + n, sizeof(json) - (size_t)n, "%s\"sensor.%s.%.*s\":%ld", nset ? "," : "",
+                          which == SENS_AS7343 ? "as7343" : "as7341", (int)kl, argv[i], v);
+            nset++;
+        }
+        if (nset) {
+            snprintf(json + n, sizeof(json) - (size_t)n, "}");
+            jl_obj_t j;
+            if (!jl_parse(json, strlen(json), &j)) { printf("Error interno al armar la configuracion.\n"); return 1; }
+            cfg_result_t res;
+            esp_err_t r = app_settings_apply_json(&j, &res);
+            jl_free(&j);
+            if (r != ESP_OK) { printf("No se pudo guardar: %s\n", esp_err_to_name(r)); return 1; }
+            app_cfg_t c;
+            app_settings_get(&c);
+            sensor_hub_apply(&c);
+            if (res.changes & CFG_CHG_SENSOR) printf("Configuracion aplicada y guardada (el fondo de 'Operacion' queda desactualizado).\n");
+            else printf("Sin cambios (valores iguales o fuera de rango).\n");
+        }
+        app_cfg_t c;
+        app_settings_get(&c);
+        for (int s2 = 0; s2 < SENS_COUNT; s2++) {
+            if (which >= 0 && s2 != which) continue;
+            const sensor_cfg_t *sc = &c.sensor[s2];
+            printf("%s: ganancia=%u (x%g) ATIME=%u ASTEP=%u -> integracion %.2f ms\n", sname(s2), sc->gain,
+                   sc->gain == 0 ? 0.5 : (double)(1u << (sc->gain - 1)), sc->atime, sc->astep, app_settings_tint_ms(sc));
+        }
+        return 0;
+    }
+usage:
+    printf("Uso: sensor info | sensor read <7343|7341> [prom] | sensor cfg [7343|7341|all] [gain=N] [atime=N] [astep=N]\n"
+           "     gain: 0..12 (AS7343) / 0..10 (AS7341), x2^(N-1); integracion = (ATIME+1)(ASTEP+1)*2.78us\n");
     return 1;
 }
 
@@ -325,6 +371,168 @@ static int cmd_lecturas(int argc, char **argv)
     }
     printf("\n(Si hay dos sensores y un solo slider: correr 'lecturas 7343' y despues 'lecturas 7341' con el slider en cada posicion.)\n");
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* meas: barrido de LEDs (casos 1 y 2)                                */
+/* ------------------------------------------------------------------ */
+
+/* Secuencia de iluminacion: R, G y B de 0 a 100 % en pasos de 'step' (siempre termina en 100). */
+#define PLAN_MAX (3 * 101)
+static int plan_build(int step, uint8_t *col, uint8_t *pwm)
+{
+    int n = 0;
+    for (int c = 0; c < 3; c++) {
+        int p = 0;
+        for (;;) {
+            col[n] = (uint8_t)c; pwm[n] = (uint8_t)p; n++;
+            if (p >= 100) break;
+            p += step;
+            if (p > 100) p = 100;
+        }
+    }
+    return n;
+}
+
+static int meas_out(void *ctx, const char *str, size_t n)
+{
+    (void)ctx;
+    fwrite(str, 1, n, stdout);
+    return 0;
+}
+
+static int cmd_meas(int argc, char **argv)
+{
+    touch();
+    const char *sub = argc > 1 ? argv[1] : "help";
+    static uint8_t col[PLAN_MAX], pwm[PLAN_MAX];
+
+    if (!strcmp(sub, "dump")) {
+        esp_err_t r = meas_log_csv(meas_out, NULL);
+        if (r != ESP_OK) printf("No hay un barrido en memoria (correr 'meas led').\n");
+        return r == ESP_OK ? 0 : 1;
+    }
+    if (!strcmp(sub, "info")) {
+        meas_meta_t m;
+        if (!meas_log_meta(&m)) { printf("No hay un barrido en memoria.\n"); return 0; }
+        printf("Barrido en memoria: %u filas, paso %u %%, %u promedios, hecho a los %u s de arranque. CSV: 'meas dump' o http://<ip>/api/meas/csv\n",
+               (unsigned)m.count, m.step_pct, m.avg, (unsigned)m.uptime_s);
+        return 0;
+    }
+
+    long step = 10;
+    if (!strcmp(sub, "plan") || !strcmp(sub, "probe")) {
+        if (argc > 2 && !parse_int(argv[2], 1, 50, &step)) { printf("Uso: meas %s [paso_pct=10]\n", sub); return 1; }
+        int total = plan_build((int)step, col, pwm);
+        bool probe = sub[1] == 'r';
+        printf("# secuencia de iluminacion (paso %ld %%): igual a la de 'meas led'\npaso,color,pwm_r,pwm_g,pwm_b\n", step);
+        if (!probe) {
+            for (int i = 0; i < total; i++)
+                printf("%d,%c,%u,%u,%u\n", i + 1, CNAME[col[i]], col[i] == 0 ? pwm[i] : 0, col[i] == 1 ? pwm[i] : 0, col[i] == 2 ? pwm[i] : 0);
+            return 0;
+        }
+        if (busy_check()) return 1;
+        printf("# Slider en la SONDA. ENTER = siguiente | b = volver un paso | q = terminar\n");
+        char line[16];
+        int i = 0;
+        while (i < total) {
+            uint8_t v[3] = { 0, 0, 0 };
+            v[col[i]] = pwm[i];
+            led_ctrl_set_raw(v[0], v[1], v[2]);
+            char prompt[100];
+            snprintf(prompt, sizeof(prompt), "[%d/%d | %c %u%%] capturar en WAVES y ENTER > ", i + 1, total, CNAME[col[i]], pwm[i]);
+            if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') break;
+            if (line[0] == 'b' || line[0] == 'B') { if (i > 0) i--; continue; }
+            printf("%d,%c,%u,%u,%u\n", i + 1, CNAME[col[i]], v[0], v[1], v[2]);
+            i++;
+        }
+        led_ctrl_off();
+        printf("%s\n", i >= total ? "Secuencia completa (LED apagado)." : "Secuencia interrumpida (LED apagado).");
+        return 0;
+    }
+
+    if (!strcmp(sub, "led")) {
+        /* meas led [paso=10] [7343|7341|both] [promedios=4] [asent_ms=500] */
+        long avg = 4, settle = 500;
+        int which = -1;
+        if ((argc > 2 && !parse_int(argv[2], 1, 50, &step)) || (argc > 3 && (which = parse_sensor(argv[3])) == -2)
+            || (argc > 4 && !parse_int(argv[4], 1, 32, &avg)) || (argc > 5 && !parse_int(argv[5], 0, 5000, &settle))) {
+            printf("Uso: meas led [paso_pct=10] [7343|7341|both] [promedios=4] [asent_ms=500]\n");
+            return 1;
+        }
+        if (busy_check()) return 1;
+
+        int total = plan_build((int)step, col, pwm);
+        app_cfg_t cfg;
+        app_settings_get(&cfg);
+        meas_meta_t m;
+        memset(&m, 0, sizeof(m));
+        m.step_pct = (uint8_t)step; m.avg = (uint8_t)avg; m.settle_ms = (uint16_t)settle;
+        m.uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
+        int order[SENS_COUNT], ns = 0;                           /* orden del slider: AS7343 y despues AS7341 */
+        for (int s2 = 0; s2 < SENS_COUNT; s2++) {
+            if (which >= 0 && s2 != which) continue;
+            sensor_info_t si;
+            sensor_hub_info(s2, &si);
+            if (!si.ok) { printf("%s no responde: se omite.\n", sname(s2)); continue; }
+            order[ns++] = s2;
+            m.used[s2] = true;
+            m.cfg[s2] = cfg.sensor[s2];
+        }
+        if (!ns) { printf("No hay sensores disponibles.\n"); return 1; }
+        if ((long)total * ns > MEAS_MAX_ROWS) { printf("Demasiadas filas (%d): usar un paso mayor.\n", total * ns); return 1; }
+        if (meas_log_begin(&m) != ESP_OK) { printf("Sin memoria para el registro.\n"); return 1; }
+
+        printf("Barrido de LEDs: %d pasos por sensor (R, G, B de 0 a 100 %% cada %ld %%), %ld promedios, asentamiento %ld ms.\n", total, step, avg, settle);
+        char hb[1100];
+        meas_log_format_header(&m, hb, sizeof(hb));
+        printf("%s", hb);
+
+        bool cancelled = false;
+        char line[16];
+        for (int q = 0; q < ns && !cancelled; q++) {
+            int s2 = order[q];
+            char prompt[110];
+            snprintf(prompt, sizeof(prompt), "\n== Poner el slider en %s y presionar ENTER para empezar (q = cancelar) > ", sname(s2));
+            if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') { cancelled = true; break; }
+            for (int i = 0; i < total; i++) {
+                uint8_t v[3] = { 0, 0, 0 };
+                v[col[i]] = pwm[i];
+                led_ctrl_set_raw(v[0], v[1], v[2]);
+                vTaskDelay(pdMS_TO_TICKS(settle));
+                meas_row_t row;
+                memset(&row, 0, sizeof(row));
+                row.sensor = (uint8_t)s2; row.color = col[i];
+                row.pwm[0] = v[0]; row.pwm[1] = v[1]; row.pwm[2] = v[2];
+                bool sat = false;
+                esp_err_t r = read_avg(s2, (int)avg, row.v, &sat);
+                if (r != ESP_OK) { printf("Error de lectura en %s: %s\n", sname(s2), esp_err_to_name(r)); cancelled = true; break; }
+                row.flags = sat ? 1u : 0u;
+                meas_log_add(&row);
+                char rb[300];
+                meas_log_format_row(&m, &row, rb, sizeof(rb));
+                printf("%s", rb);
+            }
+            led_ctrl_off();
+        }
+        led_ctrl_off();
+        meas_meta_t done;
+        meas_log_meta(&done);
+        printf("\n%s: %u filas guardadas en memoria. Descargar: http://<ip>/api/meas/csv  o  'meas dump'.\n",
+               cancelled ? "Barrido interrumpido" : "Barrido completo", (unsigned)done.count);
+        return 0;
+    }
+
+    printf("Uso:\n"
+           "  meas led [paso_pct=10] [7343|7341|both] [prom=4] [asent_ms=500]\n"
+           "      Caso 1: R, G y B de 0 a 100 %% en pasos programables, un sensor por vez (el slider se cambia\n"
+           "      a mano entre uno y otro). Guarda un CSV con el PWM, las cuentas por canal y las condiciones\n"
+           "      de registro (ganancia, ATIME, ASTEP, integracion). Los sensores se configuran con 'sensor cfg'.\n"
+           "  meas probe [paso_pct=10]   Caso 2: la misma secuencia, con ENTER en cada paso para medir con la sonda.\n"
+           "  meas plan [paso_pct=10]    Lista la secuencia sin encender nada.\n"
+           "  meas dump | meas info      CSV del ultimo barrido / resumen.\n"
+           "  Caso 3 (monocromador, sin LED): calsens start ... y calsens sweep.\n");
+    return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -438,16 +646,18 @@ static int cmd_calsens(int argc, char **argv)
         return 0;
     }
     if (!strcmp(sub, "sweep")) {
-        /* calsens sweep [7343|7341|all] [noprobe] [<desde_nm>]
-         * Posiciones del slider, en orden fisico: AS7343 - sonda (WAVES) - AS7341.
-         * Con mas de una posicion se recorre en serpiente (A,sonda,B / B,sonda,A / ...): un movimiento menos por paso. */
+        /* calsens sweep [7343|7341|all] [porlambda] [sonda] [desde_nm]
+         * Por defecto, UN SENSOR POR VEZ (igual que 'meas led'): se recorren todas las longitudes de onda con el
+         * slider en el primer sensor, se pide cambiarlo, y se recorren con el segundo. Sin LED.
+         * 'porlambda': en cada longitud de onda se pide AS7343, [sonda] y AS7341 en serpiente ('sonda' incluye la sonda). */
         int only = -1;
-        bool probe = true;
+        bool bylambda = false, probe = false;
         long from = 0;
         for (int i = 2; i < argc; i++) {
-            if (!strcmp(argv[i], "noprobe")) probe = false;
+            if (!strcmp(argv[i], "porlambda")) bylambda = true;
+            else if (!strcmp(argv[i], "sonda")) { probe = true; bylambda = true; }
             else if (parse_int(argv[i], CAL_NM_MIN, CAL_NM_MAX, &from)) { }
-            else if ((only = parse_sensor(argv[i])) == -2) { printf("Uso: calsens sweep [7343|7341|all] [noprobe] [desde_nm]\n"); return 1; }
+            else if ((only = parse_sensor(argv[i])) == -2) { printf("Uso: calsens sweep [7343|7341|all] [porlambda] [sonda] [desde_nm]\n"); return 1; }
         }
         cal_hdr_t h;
         if (calsens_get_header(&h) != ESP_OK || !calsens_active()) { printf("No hay sesion activa (calsens start / resume).\n"); return 1; }
@@ -461,21 +671,30 @@ static int cmd_calsens(int argc, char **argv)
 
         long nwl = (h.end_nm - h.start_nm) / h.step_nm + 1;
         long total = nwl * np;
-        long i = from > h.start_nm ? ((from - h.start_nm) / h.step_nm) * np : 0;
-        printf("Barrido %u..%u nm paso %u: %ld pasos (%d posiciones del slider por longitud de onda%s).\n",
-               h.start_nm, h.end_nm, h.step_nm, total, np, np > 1 ? ", en serpiente" : "");
+        long first = from > h.start_nm ? ((from - h.start_nm) / h.step_nm) : 0;     /* longitud de onda inicial */
+        long i = bylambda ? first * np : first;
+        printf("Barrido %u..%u nm paso %u: %ld pasos, %s.\n", h.start_nm, h.end_nm, h.step_nm, total,
+               bylambda ? (np > 1 ? "por longitud de onda, en serpiente" : "un sensor") : "un sensor por vez");
         printf("ENTER = capturar y seguir | s = saltear | b = volver un paso | q = terminar (guarda en flash)\n");
 
         char line[16];
         int captured = 0, since_save = 0;
         bool warned = false;
         while (i < total) {
-            long w = i / np, k = i % np;
-            int p = pos[(w & 1) && np > 1 ? np - 1 - (int)k : (int)k];
+            long w, k;
+            int p;
+            if (bylambda) { w = i / np; k = i % np; p = pos[(w & 1) && np > 1 ? np - 1 - (int)k : (int)k]; }
+            else          { w = i % nwl; k = i / nwl; p = pos[k]; }
             unsigned nm = h.start_nm + (unsigned)w * h.step_nm;
-            char prompt[96];
+            char prompt[110];
+
+            if (!bylambda && (k == 0 ? i == first : w == 0)) {
+                /* inicio de la pasada de un sensor: pedir que el slider este en su posicion */
+                snprintf(prompt, sizeof(prompt), "== Pasada de %s (%ld pasos): poner el slider en %s y ENTER (q = terminar) > ", sname(p), nwl - first, sname(p));
+                if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') break;
+            }
             if (p < 0) snprintf(prompt, sizeof(prompt), "[%ld/%ld | %u nm] slider en la SONDA: capturar en WAVES y ENTER > ", i + 1, total, nm);
-            else       snprintf(prompt, sizeof(prompt), "[%ld/%ld | %u nm] slider en %s > ", i + 1, total, nm, sname(p));
+            else       snprintf(prompt, sizeof(prompt), "[%ld/%ld | %u nm | %s] ENTER > ", i + 1, total, nm, sname(p));
             if (!ask(prompt, line, sizeof(line)) || line[0] == 'q' || line[0] == 'Q') break;
             if (line[0] == 'b' || line[0] == 'B') { if (i > 0) i--; continue; }
             if (line[0] == 's' || line[0] == 'S') { i++; continue; }
@@ -497,7 +716,7 @@ static int cmd_calsens(int argc, char **argv)
         esp_err_t sr = calsens_save();
         printf("%s. %d punto(s) capturados en este barrido; %s\n", i >= total ? "Barrido completo" : "Barrido terminado",
                captured, sr == ESP_OK ? "tabla guardada en flash." : "NO se pudo guardar en flash.");
-        if (i < total) printf("Para seguir: calsens resume y calsens sweep ... %u\n", h.start_nm + (unsigned)(i / np) * h.step_nm);
+        printf("Archivos CSV por sensor: http://<ip>/api/cal/export?what=as7343  y  ?what=as7341  (o 'calsens dump 7343' / 'calsens dump 7341').\n");
         return 0;
     }
     printf("Uso: calsens start|resume|sweep|cap|dark|del|dump|info|save|end   (calsens sin argumentos: info)\n");
@@ -513,7 +732,6 @@ static int color_index(const char *s)
     if (!s || s[1]) return -1;
     switch (tolower((unsigned char)s[0])) { case 'r': return 0; case 'g': return 1; case 'b': return 2; default: return -1; }
 }
-static const char CNAME[3] = { 'R', 'G', 'B' };
 
 static void ledcal_show_lut(void)
 {
@@ -660,6 +878,7 @@ esp_err_t console_cli_start(void)
     reg("led",    "LED: led <r> <g> <b> | led raw <r> <g> <b> | led off", cmd_led);
     reg("sensor", "Sensores: sensor info | sensor read <7343|7341> [promedios]", cmd_sensor);
     reg("lecturas", "Conteos crudos (negro, R, G, B) de los sensores: lecturas [7343|7341|all] [pct] [prom] [asent_ms]", cmd_lecturas);
+    reg("meas",   "Barrido de LEDs: meas led|probe|plan|dump|info (casos 1 y 2)", cmd_meas);
     reg("calsens","Calibracion de sensores con monocromador: start|resume|sweep|cap|dark|del|dump|info|save|end", cmd_calsens);
     reg("ledcal", "Curva de los LEDs: sweep <r|g|b|all> ... | lut [on|off] | lutset", cmd_ledcal);
     reg("reboot", "Reinicia el equipo", cmd_reboot);

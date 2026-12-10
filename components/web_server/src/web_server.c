@@ -15,6 +15,7 @@
 #include "calib_store.h"
 #include "json_lite.h"
 #include "led_ctrl.h"
+#include "meas_log.h"
 #include "sensor_hub.h"
 #include "study_engine.h"
 #include "wifi_manager.h"
@@ -1000,6 +1001,24 @@ static esp_err_t h_cal_export(httpd_req_t *req)
     return ret;
 }
 
+/* Ultimo barrido de LEDs (meas led) como CSV. */
+static int meas_chunk(void *ctx, const char *str, size_t n)
+{
+    return httpd_resp_send_chunk((httpd_req_t *)ctx, str, (ssize_t)n) == ESP_OK ? 0 : 1;
+}
+
+static esp_err_t h_meas_csv(httpd_req_t *req)
+{
+    meas_meta_t m;
+    if (!meas_log_meta(&m)) return send_err(req, S404, "not_found", "No hay un barrido de LEDs en memoria (consola: meas led)");
+    httpd_resp_set_type(req, "text/csv; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "Content-Disposition", "attachment; filename=\"barrido_leds.csv\"");
+    esp_err_t r = meas_log_csv(meas_chunk, req);
+    if (r == ESP_OK) httpd_resp_send_chunk(req, NULL, 0);
+    return r;
+}
+
 static bool doc_kind(httpd_req_t *req, cal_region_t *r)
 {
     char q[48], v[16];
@@ -1179,6 +1198,7 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/api/cal/doc",            .method = HTTP_POST, .handler = h_cal_doc_post },
     { .uri = "/api/cal/led/lut",        .method = HTTP_GET,  .handler = h_cal_lut_get },
     { .uri = "/api/cal/led/lut",        .method = HTTP_POST, .handler = h_cal_lut_post },
+    { .uri = "/api/meas/csv",           .method = HTTP_GET,  .handler = h_meas_csv },
     { .uri = "/api/cal/export",         .method = HTTP_GET,  .handler = h_cal_export },
     { .uri = "/api/cal/clear",          .method = HTTP_POST, .handler = h_cal_clear },
 };

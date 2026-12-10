@@ -88,22 +88,33 @@ Uso típico en campo: conectar el celular al AP del equipo, cargar la red del ho
 
 ## Consola serie
 
-Con el equipo conectado por USB, abrir el monitor (en VS Code: *ESP-IDF: Monitor Device*) y escribir `help`. Comandos principales:
+Con el equipo conectado por USB, abrir el monitor (en VS Code: *ESP-IDF: Monitor Device*, o Tera Term/PuTTY a 115200) y escribir `help`.
+
+### Casos de uso de calibración
+
+1. **LEDs medidos con los sensores propios** (`meas led`): R, G y B de 0 a 100 % en pasos programables, primero con un sensor y, tras cambiar el slider a mano, con el otro. Guarda un CSV con el PWM de cada color, las cuentas de cada canal y las condiciones de registro (ganancia, ATIME, ASTEP, tiempo de integración, promedios).
+   - Configurar antes cada sensor: `sensor cfg 7343 gain=5 atime=29 astep=599`.
+   - Correr: `meas led 10 both` (paso 10 %, ambos sensores, ENTER para empezar cada sensor).
+   - Exportar: `meas dump` o `http://<ip>/api/meas/csv`.
+2. **LEDs medidos con la sonda comercial** (`meas probe`): la misma secuencia de iluminación, con ENTER en cada paso para capturar a mano en WAVES. `meas plan` lista la secuencia sin encender nada.
+3. **Monocromador, sin LED** (`calsens`): un sensor por vez, igual que en 1.
+   - `calsens start 400 700 10` (desde, hasta, paso en nm; máscara 1=AS7343, 2=AS7341, 3=ambos), después `calsens sweep`.
+   - Descarga: `http://<ip>/api/cal/export?what=as7343` y `?what=as7341` (o `calsens dump 7343`).
+
+### Comandos
 
 | Comando | Qué hace |
 |---|---|
-| `status` | Wi-Fi, sensores, LED, calibración |
+| `status` | Wi-Fi (con la MAC), sensores, LED, calibración |
 | `wifi list\|scan\|add <ssid> [clave]\|del <ssid>\|connect <ssid>\|ap` | Redes y modo AP |
 | `led <r> <g> <b>` / `led raw <r> <g> <b>` / `led off` | LED (con o sin linealización) |
-| `sensor read <7343\|7341> [n]` | Lectura promediada de un sensor |
-| `lecturas [7343\|7341\|all] [pct] [prom]` | Conteos crudos de cada canal con LED apagado, R, G y B (sin calibración ni normalización) |
-| `calsens start <desde> <hasta> <paso> [mascara] [prom]` | Inicia sesión del monocromador |
-| `calsens sweep [7343\|7341\|all] [noprobe] [desde_nm]` | Barrido guiado con contador. Slider AS7343 - sonda - AS7341 en serpiente; ENTER captura, `b` vuelve, `s` saltea, `q` termina. Guarda en flash cada 25 puntos y al terminar |
-| `calsens cap/dark/del/dump/info/save/end` | Captura puntual, oscuro, borrar, volcar CSV, guardar en flash |
-| `ledcal sweep <r\|g\|b\|all> [paso] [manual\|auto] [none\|7343\|7341]` | Barrido de PWM con contador; por defecto `manual` (el LED queda fijo hasta ENTER, slider en la sonda); `b` vuelve un paso |
-| `ledcal lut [on\|off]`, `ledcal lutset <r\|g\|b> <11 valores>` | Linealización de los LEDs |
+| `sensor info\|read <7343\|7341> [n]\|cfg [sensor] [gain=N] [atime=N] [astep=N]` | Lectura y configuración de sensores |
+| `lecturas [7343\|7341\|all] [pct] [prom]` | Conteos crudos con LED apagado, R, G y B |
+| `meas led\|probe\|plan\|dump\|info` | Casos 1 y 2 |
+| `calsens start\|resume\|sweep\|cap\|dark\|del\|dump\|info\|save\|end` | Caso 3. `sweep`: un sensor por vez; `porlambda` pide ambos en cada longitud de onda (serpiente), `sonda` agrega la sonda |
+| `ledcal sweep\|lut\|lutset` | Barrido manual de PWM y linealización de LEDs |
 
-La consola usa el puerto configurado en `menuconfig` (*Component config → ESP System Settings → Channel for console output*): UART (conector UART de la placa) o USB-Serial-JTAG (conector USB).
+La consola usa el puerto configurado en `menuconfig` (*Component config → ESP System Settings → Channel for console output*): UART o USB-Serial-JTAG.
 
 ## Compilar y cargar
 
@@ -145,6 +156,7 @@ components/
   wifi_manager/       Estación + redes guardadas + AP de respaldo (AP forzado por botón)
   ip_announce/        Aviso de IP (serie + broadcast UDP) cuando nadie usa la app
   console_cli/        Consola serie: calibración de sensores y curva de LEDs
+  meas_log/           Registro en RAM del barrido de LEDs y exportación a CSV
   web_server/         API REST y archivos estáticos embebidos (www/)
   json_lite/          Parser y escritor JSON mínimo, sin dependencias
   common/             Tipos compartidos
