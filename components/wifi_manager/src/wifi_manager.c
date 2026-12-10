@@ -48,12 +48,34 @@ static volatile bool s_quiet;            /* desconexion provocada por nosotros: 
 /* Eventos                                                            */
 /* ------------------------------------------------------------------ */
 
+static const char *reason_text(int r)
+{
+    switch (r) {
+    case 2:   return "autenticacion vencida: el AP no respondio o la rechazo";
+    case 4:   return "asociacion vencida";
+    case 5:   return "el AP no tiene lugar para mas clientes";
+    case 6: case 7: return "trama de clase invalida";
+    case 8:   return "el AP te desasocio";
+    case 15:  return "handshake de 4 vias vencido: clave incorrecta o mala senal";
+    case 23:  return "autenticacion 802.1X fallida (red empresarial?)";
+    case 201: return "no se encontro el AP";
+    case 202: return "autenticacion fallida: clave incorrecta o filtrado por MAC";
+    case 203: return "asociacion rechazada por el AP";
+    case 204: return "handshake vencido";
+    case 205: return "conexion fallida";
+    case 210: case 211: case 212: return "modo de seguridad no compatible";
+    default:  return "ver WIFI_REASON_* de ESP-IDF";
+    }
+}
+
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
     if (base == WIFI_EVENT) {
         switch (id) {
         case WIFI_EVENT_STA_DISCONNECTED: {
+            const wifi_event_sta_disconnected_t *d = data;
+            if (!s_quiet) ESP_LOGW(TAG, "Desconectado/rechazado: motivo %d (%s)", d->reason, reason_text(d->reason));
             bool was_up, connecting;
             xSemaphoreTake(s_mu, portMAX_DELAY);
             connecting = s_connecting;

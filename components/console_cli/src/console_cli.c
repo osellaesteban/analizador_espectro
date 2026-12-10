@@ -6,6 +6,7 @@
 #include <string.h>
 #include "esp_console.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -102,6 +103,10 @@ static int cmd_status(int argc, char **argv)
 {
     touch();
     (void)argc; (void)argv;
+    uint8_t mac[6] = { 0 };
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
+        printf("MAC   : %02X:%02X:%02X:%02X:%02X:%02X (estacion Wi-Fi: la que hay que habilitar si la red filtra por MAC)\n",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     wifi_info_t wi;
     wifi_manager_get_info(&wi);
     if (wi.connected) printf("Wi-Fi : conectado a \"%s\"  IP %s  RSSI %d dBm\n", wi.ssid, wi.ip, wi.rssi);
