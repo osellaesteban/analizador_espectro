@@ -24,7 +24,7 @@
 #define IP_BEACON_PORT        48500
 #endif
 #ifndef IP_LOG_PERIOD_S
-#define IP_LOG_PERIOD_S       15      /* periodo del aviso por puerto serie */
+#define IP_LOG_PERIOD_S       45      /* periodo del aviso por puerto serie */
 #endif
 
 esp_err_t ip_announce_start(void);

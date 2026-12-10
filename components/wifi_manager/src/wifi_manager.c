@@ -15,6 +15,8 @@
 static const char *TAG = "WIFI_MGR";
 
 #define CONNECT_TIMEOUT_MS   12000
+#define CONNECT_RETRIES      10      /* intentos por red cuando el rechazo parece transitorio */
+#define RETRY_DELAY_MS       800
 #define AP_OFF_DELAY_MS      60000
 #define AP_RETRY_PERIOD_MS   60000
 #define WIFI_POWER_SAVE      1       /* MIN_MODEM en modo STA puro (bateria) */
@@ -42,6 +44,7 @@ static char      s_ip[16];
 static TickType_t s_ap_off_at;           /* 0 = sin programar */
 static volatile bool s_force_req;        /* pedido de AP forzado: cortar los intentos en curso */
 static bool      s_force_ap;             /* AP forzado (boton): sin reintentos ni apagado automatico */
+static volatile int  s_last_reason;      /* ultimo motivo de desconexion (WIFI_REASON_*) */
 static volatile bool s_quiet;            /* desconexion provocada por nosotros: no es una perdida */
 
 /* ------------------------------------------------------------------ */
@@ -75,6 +78,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         switch (id) {
         case WIFI_EVENT_STA_DISCONNECTED: {
             const wifi_event_sta_disconnected_t *d = data;
+            if (!s_quiet) s_last_reason = d->reason;
             if (!s_quiet) ESP_LOGW(TAG, "Desconectado/rechazado: motivo %d (%s)", d->reason, reason_text(d->reason));
             bool was_up, connecting;
             xSemaphoreTake(s_mu, portMAX_DELAY);
@@ -158,15 +162,14 @@ static void ap_off(void)
 #endif
 }
 
-static bool connect_one(const saved_net_t *net)
+static bool connect_once(const saved_net_t *net)
 {
-    ESP_LOGI(TAG, "Probando red \"%s\"", net->ssid);
-
     s_quiet = true;
     esp_wifi_disconnect();
     vTaskDelay(pdMS_TO_TICKS(200));
     s_quiet = false;
     xEventGroupClearBits(s_bits, BIT_GOT_IP | BIT_FAIL);
+    s_last_reason = 0;
 
     wifi_config_t sta = { 0 };
     strlcpy((char *)sta.sta.ssid, net->ssid, sizeof(sta.sta.ssid));
@@ -182,8 +185,27 @@ static bool connect_one(const saved_net_t *net)
                                    pdMS_TO_TICKS(CONNECT_TIMEOUT_MS));
     }
     xSemaphoreTake(s_mu, portMAX_DELAY); s_connecting = false; xSemaphoreGive(s_mu);
+    return (bits & BIT_GOT_IP) != 0;
+}
 
-    if (bits & BIT_GOT_IP) {
+/* Reintenta CONNECT_RETRIES veces cuando el rechazo puede ser transitorio (el AP no contesto la
+ * autenticacion/asociacion). No reintenta si la red no esta (201) ni con clave incorrecta (202, 15). */
+static bool connect_one(const saved_net_t *net)
+{
+    ESP_LOGI(TAG, "Probando red \"%s\"", net->ssid);
+
+    bool ok = false;
+    for (int attempt = 1; attempt <= CONNECT_RETRIES && !ok; attempt++) {
+        if (attempt > 1) ESP_LOGW(TAG, "Reintento %d/%d", attempt, CONNECT_RETRIES);
+        ok = connect_once(net);
+        if (ok) break;
+        int r = s_last_reason;
+        bool transient = (r == 2 || r == 4 || r == 5 || r == 203 || r == 205);
+        if (!transient || s_force_req) break;
+        vTaskDelay(pdMS_TO_TICKS(RETRY_DELAY_MS));
+    }
+
+    if (ok) {
         xSemaphoreTake(s_mu, portMAX_DELAY);
         strlcpy(s_ssid, net->ssid, sizeof(s_ssid));
         xSemaphoreGive(s_mu);
