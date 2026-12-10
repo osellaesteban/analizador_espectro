@@ -359,9 +359,68 @@ async function calApi(req, res, u, p, m) {
   return null;
 }
 
+
+// ---- Barridos guiados (meas_run) simulados
+const MR = { state: 'idle', mode: 'led', sensor: '', i: 0, total: 0, color: 0, pwm: [0, 0, 0], step: 10, rows: [], msg: '', queue: [], plan: [], timer: null, avg: 4 };
+function mrPlan(step) { const a = []; for (let c = 0; c < 3; c++) { let p = 0; for (;;) { a.push([c, p]); if (p >= 100) break; p = Math.min(100, p + step); } } return a; }
+function mrSet(o) { Object.assign(MR, o); }
+function mrPwm(c, p) { const v = [0, 0, 0]; v[c] = p; return v; }
+function mrNextSensor() {
+  if (!MR.queue.length) { mrSet({ state: 'done', msg: 'Barrido completo', sensor: '', pwm: [0, 0, 0] }); return; }
+  const s = MR.queue.shift();
+  mrSet({ state: 'wait_slider', sensor: s, i: 0, msg: 'Poner el slider en ' + s.toUpperCase() + ' y continuar', cur: s });
+}
+function mrRun() {
+  let k = 0; mrSet({ state: 'running', msg: 'Midiendo ' + MR.cur.toUpperCase() });
+  MR.timer = setInterval(() => {
+    if (MR.state !== 'running') { clearInterval(MR.timer); return; }
+    const [c, p] = MR.plan[k]; const nch = MR.cur === 'as7343' ? 14 : 10;
+    const v = Array.from({ length: nch }, (_, j) => Math.round(p * (50 + 30 * Math.sin(j + c)) * 4 + 30 + Math.random() * 8));
+    MR.rows.push({ i: MR.rows.length, sensor: MR.cur, color: c, pwm_r: c === 0 ? p : 0, pwm_g: c === 1 ? p : 0, pwm_b: c === 2 ? p : 0, sat: 0, v });
+    k++; mrSet({ i: k, total: MR.plan.length, color: c, pwm: mrPwm(c, p) });
+    if (k >= MR.plan.length) { clearInterval(MR.timer); mrNextSensor(); }
+  }, 80);
+}
+async function measApi(req, res, p, m, u) {
+  if (p === '/api/meas/status' && m === 'GET') {
+    return send(res, 200, { state: MR.state, mode: MR.mode, sensor: MR.sensor || '', i: MR.i, total: MR.total, color: MR.color, pwm: MR.pwm,
+      step_pct: MR.step, rows: MR.mode === 'led' ? MR.rows.length : 0, busy: ['wait_slider', 'running', 'wait_step'].includes(MR.state), msg: MR.msg,
+      cfg: ['as7343', 'as7341'].map((id) => { const g = cfg['sensor.' + id + '.gain'], at = cfg['sensor.' + id + '.atime'], as = cfg['sensor.' + id + '.astep'];
+        return { id, gain: g, gain_x: g === 0 ? 0.5 : Math.pow(2, g - 1), atime: at, astep: as, tint_ms: (at + 1) * (as + 1) * 2.78e-3 }; }) });
+  }
+  if (p === '/api/meas/rows' && m === 'GET') { const from = parseInt(u.query.from || '0', 10); return send(res, 200, { count: MR.rows.length, rows: MR.rows.slice(from, from + 40) }); }
+  if (p === '/api/meas/csv' && m === 'GET') { res.writeHead(200, { 'Content-Type': 'text/csv' }); return res.end('sensor,color\n' + MR.rows.map((r) => r.sensor + ',' + r.color).join('\n')); }
+  if (p === '/api/meas/start' && m === 'POST') {
+    const b = (await readBody(req)) || {};
+    if (['wait_slider', 'running', 'wait_step'].includes(MR.state)) return err(res, 409, 'busy', 'Hay un barrido o un estudio en curso');
+    if (!(b.step >= 1 && b.step <= 50)) return err(res, 400, 'bad_args', 'Parámetros fuera de rango');
+    MR.mode = b.mode === 'probe' ? 'probe' : 'led'; MR.step = b.step; MR.plan = mrPlan(b.step); MR.total = MR.plan.length; MR.rows = [];
+    if (MR.mode === 'probe') { MR.i = 1; mrSet({ state: 'wait_step', color: MR.plan[0][0], pwm: mrPwm(...MR.plan[0]), msg: 'Paso 1/' + MR.total + ': capturar con la sonda' }); }
+    else { MR.queue = b.sensor === 'as7343' ? ['as7343'] : b.sensor === 'as7341' ? ['as7341'] : ['as7343', 'as7341']; mrNextSensor(); }
+    return send(res, 202, { ok: true });
+  }
+  if (p === '/api/meas/next' && m === 'POST') {
+    if (MR.state === 'wait_slider') { mrRun(); return send(res, 200, { ok: true }); }
+    if (MR.state === 'wait_step') {
+      if (MR.i >= MR.total) mrSet({ state: 'done', msg: 'Secuencia completa', pwm: [0, 0, 0] });
+      else { const [c, pp] = MR.plan[MR.i]; MR.i++; mrSet({ color: c, pwm: mrPwm(c, pp), msg: 'Paso ' + MR.i + '/' + MR.total + ': capturar con la sonda' }); }
+      return send(res, 200, { ok: true });
+    }
+    return err(res, 409, 'idle', 'No hay un barrido en curso');
+  }
+  if (p === '/api/meas/back' && m === 'POST') {
+    if (MR.state !== 'wait_step') return err(res, 409, 'idle', 'No hay un barrido en curso');
+    if (MR.i > 1) { MR.i--; const [c, pp] = MR.plan[MR.i - 1]; mrSet({ color: c, pwm: mrPwm(c, pp), msg: 'Paso ' + MR.i + '/' + MR.total + ': capturar con la sonda' }); }
+    return send(res, 200, { ok: true });
+  }
+  if (p === '/api/meas/cancel' && m === 'POST') { clearInterval(MR.timer); if (['wait_slider', 'running', 'wait_step'].includes(MR.state)) mrSet({ state: 'cancelled', msg: 'Cancelado', pwm: [0, 0, 0] }); return send(res, 200, { ok: true }); }
+  return null;
+}
+
 async function api(req, res, u) {
   const p = u.pathname, m = req.method;
   tickTask();
+  if (p.startsWith('/api/meas/')) { if ((await measApi(req, res, p, m, u)) !== null) return; }
   if (p.startsWith('/api/cal/')) { if ((await calApi(req, res, u, p, m)) !== null) return; }
   if (p === '/api/status' && m === 'GET') {
     return send(res, 200, {

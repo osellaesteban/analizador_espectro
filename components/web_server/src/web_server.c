@@ -16,6 +16,7 @@
 #include "json_lite.h"
 #include "led_ctrl.h"
 #include "meas_log.h"
+#include "meas_run.h"
 #include "sensor_hub.h"
 #include "study_engine.h"
 #include "wifi_manager.h"
@@ -47,6 +48,7 @@ static void cal_refresh(void)
 extern const char index_html_start[] asm("_binary_index_html_start");
 extern const char app_js_start[]     asm("_binary_app_js_start");
 extern const char calib_js_start[]   asm("_binary_calib_js_start");
+extern const char barridos_js_start[] asm("_binary_barridos_js_start");
 extern const char app_css_start[]    asm("_binary_app_css_start");
 
 static const char *const ROLE_STR[3] = { "none", "t180", "f90" };
@@ -177,6 +179,7 @@ static esp_err_t send_static(httpd_req_t *req, const char *type, const char *dat
 
 static esp_err_t h_index(httpd_req_t *req) { return send_static(req, "text/html; charset=utf-8", index_html_start); }
 static esp_err_t h_js(httpd_req_t *req)    { return send_static(req, "application/javascript; charset=utf-8", app_js_start); }
+static esp_err_t h_barridos_js(httpd_req_t *req) { return send_static(req, "application/javascript; charset=utf-8", barridos_js_start); }
 static esp_err_t h_calib_js(httpd_req_t *req) { return send_static(req, "application/javascript; charset=utf-8", calib_js_start); }
 static esp_err_t h_css(httpd_req_t *req)   { return send_static(req, "text/css; charset=utf-8", app_css_start); }
 
@@ -1001,6 +1004,136 @@ static esp_err_t h_cal_export(httpd_req_t *req)
     return ret;
 }
 
+
+/* ------------------------------------------------------------------ */
+/* Barridos guiados (meas_run): casos de uso 1 y 2                    */
+/* ------------------------------------------------------------------ */
+
+static const char *const MR_STATE[] = { "idle", "wait_slider", "running", "wait_step", "done", "error", "cancelled" };
+
+static esp_err_t h_meas_status(httpd_req_t *req)
+{
+    meas_run_status_t st;
+    meas_run_status(&st);
+    app_cfg_t cfg;
+    app_settings_get(&cfg);
+
+    jw_t w;
+    char *b = json_begin(&w, 1536);
+    if (!b) return err_nomem(req);
+    jw_obj_begin(&w);
+    jw_kv_str(&w, "state", MR_STATE[st.state <= MR_CANCELLED ? st.state : 0]);
+    jw_kv_str(&w, "mode", st.mode == MR_MODE_PROBE ? "probe" : "led");
+    jw_kv_str(&w, "sensor", st.sensor >= 0 && st.sensor < SENS_COUNT ? SENS_ID[st.sensor] : "");
+    jw_kv_num(&w, "i", st.i);
+    jw_kv_num(&w, "total", st.total);
+    jw_kv_num(&w, "color", st.color);
+    jw_key(&w, "pwm");
+    jw_arr_begin(&w);
+    for (int i = 0; i < 3; i++) jw_num(&w, st.pwm[i]);
+    jw_arr_end(&w);
+    jw_kv_num(&w, "step_pct", st.step_pct);
+    jw_kv_num(&w, "rows", (double)st.rows);
+    jw_kv_bool(&w, "busy", meas_run_busy());
+    jw_kv_str(&w, "msg", st.msg);
+
+    jw_key(&w, "cfg");
+    jw_arr_begin(&w);
+    for (int i = 0; i < SENS_COUNT; i++) {
+        double x = cfg.sensor[i].gain == 0 ? 0.5 : (double)(1u << (cfg.sensor[i].gain - 1));
+        double tint = (double)(int)(app_settings_tint_ms(&cfg.sensor[i]) * 100.0 + 0.5) / 100.0;
+        jw_obj_begin(&w);
+        jw_kv_str(&w, "id", SENS_ID[i]);
+        jw_kv_num(&w, "gain", cfg.sensor[i].gain);
+        jw_kv_num(&w, "gain_x", x);
+        jw_kv_num(&w, "atime", cfg.sensor[i].atime);
+        jw_kv_num(&w, "astep", cfg.sensor[i].astep);
+        jw_kv_num(&w, "tint_ms", tint);
+        jw_obj_end(&w);
+    }
+    jw_arr_end(&w);
+    jw_obj_end(&w);
+    return json_done(req, S200, b, &w);
+}
+
+static esp_err_t h_meas_start(httpd_req_t *req)
+{
+    BODY_OR_FAIL(req, j);
+    const char *mode = "led", *sens = "both";
+    double step = 10, avg = 4, settle = 150;
+    jl_get_str(&j, "mode", &mode);
+    jl_get_str(&j, "sensor", &sens);
+    jl_get_num(&j, "step", &step);
+    jl_get_num(&j, "avg", &avg);
+    jl_get_num(&j, "settle_ms", &settle);
+    int which = -1;
+    if (strcmp(sens, "as7343") == 0) which = SENS_AS7343;
+    else if (strcmp(sens, "as7341") == 0) which = SENS_AS7341;
+    mr_mode_t m = strcmp(mode, "probe") == 0 ? MR_MODE_PROBE : MR_MODE_LED;
+    esp_err_t r = meas_run_start(m, (int)step, which, (int)avg, (int)settle);
+    jl_free(&j);
+    if (r == ESP_ERR_INVALID_STATE) return send_err(req, S409, "busy", "Hay un barrido o un estudio en curso");
+    if (r == ESP_ERR_INVALID_ARG)   return send_err(req, S400, "bad_args", "Parametros fuera de rango (paso 1-50, promedios 1-32, espera 0-5000 ms)");
+    if (r != ESP_OK) return err_nomem(req);
+    return send_ok(req, S202);
+}
+
+static esp_err_t h_meas_next(httpd_req_t *req)
+{
+    return meas_run_next() == ESP_OK ? send_ok(req, S200) : send_err(req, S409, "idle", "No hay un barrido en curso");
+}
+static esp_err_t h_meas_back(httpd_req_t *req)
+{
+    return meas_run_back() == ESP_OK ? send_ok(req, S200) : send_err(req, S409, "idle", "No hay un barrido en curso");
+}
+static esp_err_t h_meas_cancel(httpd_req_t *req)
+{
+    meas_run_cancel();
+    return send_ok(req, S200);
+}
+
+/* GET /api/meas/rows?from=N : hasta 40 filas del registro como JSON. */
+static esp_err_t h_meas_rows(httpd_req_t *req)
+{
+    uint32_t from = 0;
+    char q[32], v[12];
+    if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+        httpd_query_key_value(q, "from", v, sizeof(v)) == ESP_OK) from = (uint32_t)atoi(v);
+
+    meas_meta_t m;
+    jw_t w;
+    char *b = json_begin(&w, 9000);
+    if (!b) return err_nomem(req);
+    jw_obj_begin(&w);
+    bool have = meas_log_meta(&m);
+    jw_kv_num(&w, "count", have ? (double)m.count : 0);
+    jw_key(&w, "rows");
+    jw_arr_begin(&w);
+    if (have) {
+        for (uint32_t i = from; i < m.count && i < from + 40; i++) {
+            meas_row_t r;
+            if (!meas_log_row(i, &r)) break;
+            int nch = r.sensor == SENS_AS7343 ? 14 : 10;
+            jw_obj_begin(&w);
+            jw_kv_num(&w, "i", i);
+            jw_kv_str(&w, "sensor", r.sensor < SENS_COUNT ? SENS_ID[r.sensor] : "");
+            jw_kv_num(&w, "color", r.color);
+            jw_kv_num(&w, "pwm_r", r.pwm[0]);
+            jw_kv_num(&w, "pwm_g", r.pwm[1]);
+            jw_kv_num(&w, "pwm_b", r.pwm[2]);
+            jw_kv_num(&w, "sat", r.flags & 1u);
+            jw_key(&w, "v");
+            jw_arr_begin(&w);
+            for (int k = 0; k < nch; k++) jw_num(&w, r.v[k]);
+            jw_arr_end(&w);
+            jw_obj_end(&w);
+        }
+    }
+    jw_arr_end(&w);
+    jw_obj_end(&w);
+    return json_done(req, S200, b, &w);
+}
+
 /* Ultimo barrido de LEDs (meas led) como CSV. */
 static int meas_chunk(void *ctx, const char *str, size_t n)
 {
@@ -1165,6 +1298,7 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/",                   .method = HTTP_GET,    .handler = h_index },
     { .uri = "/app.js",             .method = HTTP_GET,    .handler = h_js },
     { .uri = "/calib.js",           .method = HTTP_GET,    .handler = h_calib_js },
+    { .uri = "/barridos.js",        .method = HTTP_GET,    .handler = h_barridos_js },
     { .uri = "/app.css",            .method = HTTP_GET,    .handler = h_css },
     { .uri = "/favicon.ico",        .method = HTTP_GET,    .handler = h_favicon },
     { .uri = "/api/status",         .method = HTTP_GET,    .handler = h_status },
@@ -1199,6 +1333,12 @@ static const httpd_uri_t ROUTES[] = {
     { .uri = "/api/cal/led/lut",        .method = HTTP_GET,  .handler = h_cal_lut_get },
     { .uri = "/api/cal/led/lut",        .method = HTTP_POST, .handler = h_cal_lut_post },
     { .uri = "/api/meas/csv",           .method = HTTP_GET,  .handler = h_meas_csv },
+    { .uri = "/api/meas/status",        .method = HTTP_GET,  .handler = h_meas_status },
+    { .uri = "/api/meas/start",         .method = HTTP_POST, .handler = h_meas_start },
+    { .uri = "/api/meas/next",          .method = HTTP_POST, .handler = h_meas_next },
+    { .uri = "/api/meas/back",          .method = HTTP_POST, .handler = h_meas_back },
+    { .uri = "/api/meas/cancel",        .method = HTTP_POST, .handler = h_meas_cancel },
+    { .uri = "/api/meas/rows",          .method = HTTP_GET,  .handler = h_meas_rows },
     { .uri = "/api/cal/export",         .method = HTTP_GET,  .handler = h_cal_export },
     { .uri = "/api/cal/clear",          .method = HTTP_POST, .handler = h_cal_clear },
 };

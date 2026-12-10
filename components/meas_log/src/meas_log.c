@@ -14,6 +14,30 @@ static const char *const CH7343[14] = { "F1","F2","FZ","F3","F4","F5","FY","FXL"
 static const char *const CH7341[10] = { "F1","F2","F3","F4","F5","F6","F7","F8","CLR","NIR" };
 static const char CNAME[3] = { 'R', 'G', 'B' };
 
+int meas_plan_build(int step, uint8_t *col, uint8_t *pwm)
+{
+    int n = 0;
+    for (int c = 0; c < 3; c++) {
+        int p = 0;
+        for (;;) {
+            col[n] = (uint8_t)c; pwm[n] = (uint8_t)p; n++;
+            if (p >= 100) break;
+            p += step;
+            if (p > 100) p = 100;
+        }
+    }
+    return n;
+}
+
+bool meas_log_row(uint32_t i, meas_row_t *out)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_spin);
+    if (s_valid && s_rows && i < s_meta.count) { *out = s_rows[i]; ok = true; }
+    portEXIT_CRITICAL(&s_spin);
+    return ok;
+}
+
 esp_err_t meas_log_begin(const meas_meta_t *m)
 {
     if (!m) return ESP_ERR_INVALID_ARG;

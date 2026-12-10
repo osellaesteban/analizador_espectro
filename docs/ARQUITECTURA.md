@@ -272,3 +272,12 @@ Notas de integración: el nombre del host mDNS se aplica al obtener IP (un cambi
 - La secuencia de iluminación (`plan_build`) es única para `meas led`, `meas probe` y `meas plan`, de modo que la medición con la sonda coincide paso a paso.
 - `calsens sweep` recorre por defecto un sensor por vez (sin LED); `GET /api/cal/export?what=as7343|as7341` baja un CSV por sensor con las condiciones en la cabecera.
 - `sensor cfg` aplica `sensor.<id>.gain|atime|astep` con `app_settings_apply_json` y `sensor_hub_apply`.
+
+## 12. Barridos guiados desde la web (meas_run)
+
+La pantalla **Barridos** (`#barridos`) hace desde el navegador lo que antes se hacia por consola:
+1. *Medir LEDs con los sensores*: R, G y B de 0 a 100 % en pasos programables, un sensor por vez (el equipo pide cambiar el slider y espera la confirmacion). CSV en `GET /api/meas/csv`.
+2. *Iluminar y medir con la sonda*: el equipo enciende cada condicion y espera (Siguiente / Atras) mientras se registra a mano en WAVES.
+3. Monocromador (sin LED): Calibracion → Sensores.
+
+Condiciones de registro (ganancia, ATIME, ASTEP) se editan en la misma pantalla. Motor: `components/meas_run`; API: `/api/meas/{status,start,next,back,cancel,rows,csv}`. La consola rechaza `meas`/`calsens`/`ledcal` mientras haya un barrido web en curso.

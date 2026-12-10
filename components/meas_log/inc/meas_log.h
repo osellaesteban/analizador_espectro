@@ -34,10 +34,15 @@ typedef struct {
     uint32_t     count;
 } meas_meta_t;
 
+/* Secuencia de iluminacion: R, G y B de 0 a 100 % en pasos de 'step' (siempre termina en 100). Devuelve la cantidad. */
+#define MEAS_PLAN_MAX (3 * 101)
+int meas_plan_build(int step, uint8_t *col, uint8_t *pwm);
+
 /* Reserva y vacia el registro (descarta el anterior). */
 esp_err_t meas_log_begin(const meas_meta_t *m);
 esp_err_t meas_log_add(const meas_row_t *r);      /* ESP_ERR_NO_MEM si esta lleno */
 bool      meas_log_meta(meas_meta_t *out);        /* false si no hay barrido */
+bool      meas_log_row(uint32_t i, meas_row_t *out);
 
 /* Texto CSV: comentarios (#) + encabezado, y una fila. Devuelven la longitud escrita. */
 int meas_log_format_header(const meas_meta_t *m, char *buf, size_t cap);

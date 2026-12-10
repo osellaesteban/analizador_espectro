@@ -188,3 +188,12 @@ curl http://espectro.local/api/measure/result
 ## Licencia
 
 A definir.
+
+## Barridos desde la web
+
+La pantalla **Barridos** (`#barridos`) hace desde el navegador lo que antes se hacia por consola:
+1. *Medir LEDs con los sensores*: R, G y B de 0 a 100 % en pasos programables, un sensor por vez (el equipo pide cambiar el slider y espera la confirmacion). CSV en `GET /api/meas/csv`.
+2. *Iluminar y medir con la sonda*: el equipo enciende cada condicion y espera (Siguiente / Atras) mientras se registra a mano en WAVES.
+3. Monocromador (sin LED): Calibracion → Sensores.
+
+Condiciones de registro (ganancia, ATIME, ASTEP) se editan en la misma pantalla. Motor: `components/meas_run`; API: `/api/meas/{status,start,next,back,cancel,rows,csv}`. La consola rechaza `meas`/`calsens`/`ledcal` mientras haya un barrido web en curso.

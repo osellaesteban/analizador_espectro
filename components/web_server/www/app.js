@@ -837,7 +837,7 @@ const Net = {
 };
 
 // ============================================================ barra de estado, sondeo y navegación
-const VIEWS = { inicio: Inicio, operacion: Op, calibracion: CalView, config: Cfg, reporte: Rep, conexion: Net };
+const VIEWS = { inicio: Inicio, operacion: Op, calibracion: CalView, barridos: BarView, config: Cfg, reporte: Rep, conexion: Net };
 function chip(id, cls, text) { const c = $(id); c.firstChild.className = 'dot ' + cls; c.lastChild.textContent = text; c.title = text; }
 function renderBar(st) {
   const w = st.wifi || {};

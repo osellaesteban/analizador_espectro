@@ -19,6 +19,7 @@
 #include "json_lite.h"
 #include "led_ctrl.h"
 #include "meas_log.h"
+#include "meas_run.h"
 #include "sensor_hub.h"
 #include "study_engine.h"
 #include "wifi_manager.h"
@@ -377,22 +378,8 @@ static int cmd_lecturas(int argc, char **argv)
 /* meas: barrido de LEDs (casos 1 y 2)                                */
 /* ------------------------------------------------------------------ */
 
-/* Secuencia de iluminacion: R, G y B de 0 a 100 % en pasos de 'step' (siempre termina en 100). */
-#define PLAN_MAX (3 * 101)
-static int plan_build(int step, uint8_t *col, uint8_t *pwm)
-{
-    int n = 0;
-    for (int c = 0; c < 3; c++) {
-        int p = 0;
-        for (;;) {
-            col[n] = (uint8_t)c; pwm[n] = (uint8_t)p; n++;
-            if (p >= 100) break;
-            p += step;
-            if (p > 100) p = 100;
-        }
-    }
-    return n;
-}
+#define PLAN_MAX MEAS_PLAN_MAX
+#define plan_build meas_plan_build
 
 static int meas_out(void *ctx, const char *str, size_t n)
 {
@@ -404,6 +391,7 @@ static int meas_out(void *ctx, const char *str, size_t n)
 static int cmd_meas(int argc, char **argv)
 {
     touch();
+    if (meas_run_busy()) { printf("Hay un barrido en curso desde la web (pantalla Barridos). Cancelalo ahi primero.\n"); return 1; }
     const char *sub = argc > 1 ? argv[1] : "help";
     static uint8_t col[PLAN_MAX], pwm[PLAN_MAX];
 
@@ -559,6 +547,7 @@ static const char *cal_err(esp_err_t r)
 static int cmd_calsens(int argc, char **argv)
 {
     touch();
+    if (meas_run_busy()) { printf("Hay un barrido en curso desde la web (pantalla Barridos). Cancelalo ahi primero.\n"); return 1; }
     const char *sub = argc > 1 ? argv[1] : "info";
 
     if (!strcmp(sub, "start")) {
@@ -749,6 +738,7 @@ static void ledcal_show_lut(void)
 static int cmd_ledcal(int argc, char **argv)
 {
     touch();
+    if (meas_run_busy()) { printf("Hay un barrido en curso desde la web (pantalla Barridos). Cancelalo ahi primero.\n"); return 1; }
     const char *sub = argc > 1 ? argv[1] : "lut";
 
     if (!strcmp(sub, "lut")) {
